@@ -34,4 +34,40 @@ patterns = [
   'hackerman-omarchy',
   '#omarchy-[A-Za-z0-9-]+',
   '\.\./omarchy/',
+  # Every URL and git remote points outside this tree: upstream's sites, mirrors and
+  # images, and third-party theme, icon and plugin repositories. [substitute] moves the
+  # ones that should follow the brand before these are kept.
+  '''(?:https?|git|ssh)://[^\s"'<>`)\]]+''',
+  '''git@[^\s:"']+:[^\s"'<>`)\]]+''',
+  'ghcr\.io/omacom/\S*',
+  'omarchy\.cn',
+  # Upstream's package and mirror hosts, also when a script puts the domain on later.
+  '(?<![\w.-])(?:arm-)?(?:stable-|rc-)?(?:mirror|pkgs)\.omarchy(?![\w-])',
+  'omarchy\.1password\.com',
+  # The package repository is [omarchy] in pacman.conf, so its section name stays.
+  '\\?\[omarchy\\?\]',
+  # Packages upstream builds elsewhere (omacom/omarchy-pkgs) and this tree installs or
+  # checks for, with the files and commands named after them. [packages] built_here
+  # lists the ones built from this tree, which do take the brand.
+  '(?<!\w)linux-omarchy[\w-]*',
+  '(?<!\w)systemd-(?:boot|stub)-omarchy[\w-]*',
+  '(?<!\w)learn-omarchy(?![\w-])',
+  '(?<!\w)omarchy-(?:chromium(?:-bin)?|lazyvim|amiga-screensaver|ane(?:-dkms|-probe|-run)?|aurora-firmware|billboard-generator|boot(?:-secure|-systemd)?|control|emacs|fish|hyprland-titlebars|local-ai|mac(?:-boot|-ml)?|meeting-recorder-bin|mlx(?:-vulkan)?|power-profiles-daemon|screensaver|speedtest|steam-fex|task-manager|themes-(?:backgrounds|intros|loops)|tiny-background|zsh|herdr|billboard(?:-app)?|emacs-(?:setup|sync-hooks)|install-emacs|restart-emacs|launch-steam|mac-snapshot-check|setup-(?:fish|zsh)|dell-haptic-touchpad)(?![\w-])',
+  # Platform packages install /usr/share/omarchy-platform/ and form omarchy-platform-* groups.
+  '(?<![\w-])omarchy-platform(?:-[a-z0-9-]+)?(?![\w-])',
+  # Platform packages install their lifecycle hooks and helpers under /usr/lib/omarchy/.
+  '/usr/lib/omarchy(?![\w-])',
+  # omarchy-keyring's keyring files.
+  '(?<!\w)omarchy(?:\.gpg|-trusted|-revoked)(?![\w-])',
+  # Omarchy Mac is upstream's installer for Apple Silicon, a product of its own.
+  'Omarchy Mac(?!\w)',
+  # Community themes, icon sets and games are named omarchy-<name>-theme and so on;
+  # the installers strip that prefix from the repository name.
+  's/\^omarchy-//; s/-(?:theme|icons|game)\$//',
+  '(?<![\w-])omarchy-[\w.+-]*-(?:theme|icons|game)\.git(?![\w-])',
 ]
+
+[packages]
+# Packages built from this tree. A package name with the previous id that is neither
+# here nor preserved above makes bin/rebrand fail: it is new upstream, and needs a call.
+built_here = ["omarchy", "omarchy-settings", "omarchy-dev", "omarchy-settings-dev"]
