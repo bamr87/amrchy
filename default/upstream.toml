@@ -35,6 +35,9 @@ fork_owned = [
   "test/shell.d/layers-test.sh",
   "bin/dev-vm",
   "docs/dev-vm.md",
+  "bin/omarchy-desktop",
+  "shell/plugins/desktop-icons/",
+  "test/shell.d/desktop-icons-test.sh",
 ]
 
 # Upstream changes this fork leaves out, as regular expressions prefixed "subject:" or "path:".
