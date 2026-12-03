@@ -129,6 +129,8 @@ omarchy-agent-account-dispatch "$agent"
 
 # The harness reads the shared ~/.agents/AGENTS.md from its first session.
 omarchy-agent-instructions "$agent" >/dev/null || true
+# amrchy: and this desktop as tools, over MCP, without holding up the choice.
+(omarchy-agent-mcp add --quiet "$agent" &>/dev/null &)
 
 [[ $selecting == "true" ]] && exit 0
 

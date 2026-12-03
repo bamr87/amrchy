@@ -23,7 +23,7 @@ Every feature follows the same rules, so the fork keeps syncing with upstream an
 
 ## Queue
 
-Each row is an issue on GitHub; the pinned issue [#37](https://github.com/bamr87/amrchy/issues/37) tracks them by milestone (Next, Later, Rebrand to Amrchy), and a _done_ row links the pull request that built it. Status: _done_, _next_ (the next to build, in order), _later_, _decide_ (needs a call first, labelled `needs-decision`).
+Each row is an issue on GitHub; the pinned issue [#37](https://github.com/bamr87/amrchy/issues/37) tracks them by milestone (Next, Later, Agents, Rebrand to Amrchy), and a _done_ row links the pull request that built it. Status: _done_, _next_ (the next to build, in order), _later_, _decide_ (needs a call first, labelled `needs-decision`).
 
 | Feature | What other desktops have | Amrchy today | Approach | Status | Issue |
 | --- | --- | --- | --- | --- | --- |
@@ -49,5 +49,10 @@ Each row is an issue on GitHub; the pinned issue [#37](https://github.com/bamr87
 | Panels over notifications | — | A bar panel cuts a notification card in half | Notifications move below an open panel | _next_ | [#19](https://github.com/bamr87/amrchy/issues/19) |
 | Tray chevron | — | The chevron runs from the pointer as the tray opens | Keep it under the pointer | _later_ | [#28](https://github.com/bamr87/amrchy/issues/28) |
 | Dock menus and Escape | Every menu closes on Escape | The dock's menus ignore Escape | Give the dock the keyboard on demand, so Escape closes its menus | _later_ | [#29](https://github.com/bamr87/amrchy/issues/29) |
+| Agent tools over MCP | — | Done: `omarchy-mcp`, registered with Claude Code and Codex | Fork-owned MCP server ([plans/agent-os.md](agent-os.md)) | _done_ | [#43](https://github.com/bamr87/amrchy/issues/43) |
+| Claude Code on a local model | — | Local models open in pi only, on 64 GB+ machines | `omarchy agent backend`, Ollama first | _next_ | [#44](https://github.com/bamr87/amrchy/issues/44) |
+| Background agent tasks | — | Agents run only in a terminal someone watches | `omarchy agent task`, transient systemd units | _next_ | [#45](https://github.com/bamr87/amrchy/issues/45) |
+| Agent caretaker | — | Crash hand-off only | Collector, then a read-only task when something needs a look | _decide_ | [#46](https://github.com/bamr87/amrchy/issues/46) |
+| Agent dev loop | — | The roadmap loop is run by hand | `agent:ready` issue to worktree task to pull request | _later_ | [#47](https://github.com/bamr87/amrchy/issues/47) |
 
 Known upstream bugs the audit found are labelled `upstream`; reporting them to Omarchy is [#33](https://github.com/bamr87/amrchy/issues/33). When upstream fixes one, the fork's fix is dropped.
