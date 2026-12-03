@@ -13,3 +13,4 @@ Process: constitution § 8.
 | --- | --- | --- | --- |
 | [0001](0001-ratify-constitution.md) | Ratify the constitution | ratified on merge | whole constitution |
 | [0002](0002-mission-statement.md) | Missions | proposed | constitution §1; PRD §1.1; feature ZK-008 |
+| [0003](0003-home-in-amrchy.md) | A new home in bamr87/amrchy | proposed | constitution §2, §5, §7; PRD NFR1; feature ZK-007 |

@@ -3,7 +3,7 @@
 
 > Every document in this repository, one line each — start with the root README, and see AGENTS.md for how to work here.
 
-**Backlog of record:** GitHub Issues with the fleet labels, unless `.github/sdlc.yml` declares a file backlog.
+**Backlog of record:** [bamr87/amrchy's GitHub Issues](https://github.com/bamr87/amrchy/issues) about the kernel.
 
 <!-- AUTO:docs-index:start -->
 <!-- AUTO:docs-index:end -->

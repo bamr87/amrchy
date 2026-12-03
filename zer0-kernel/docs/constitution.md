@@ -21,10 +21,10 @@ _Source: [PRD.md](../PRD.md) §1.1._
 ## 2. Invariants (non-negotiable)
 
 - Every change lands through a pull request a human merges; nothing is pushed to `main` by an agent.
-- CI (`.github/workflows/ci.yml`) is green before merge.
+- CI (`.github/workflows/zer0-kernel.yml` at the root of bamr87/amrchy) is green before merge.
 - No secrets, credentials or generated artifacts in git.
 - Every user-facing capability has a feature id in `features/features.yml` linked to a PRD requirement.
-- Autonomous lanes stay off (`EVOLVE_ENABLED` unset) until the maintainer turns them on.
+- Autonomous lanes stay off until the maintainer turns them on.
 
 ## 3. Authority and precedence
 
@@ -55,7 +55,7 @@ When two documents disagree, the higher one wins and the lower one is fixed in t
 | `features/features.yml` | What the product does, where, proven how | Repo | Every user-facing feature has an id, `status`, location and `prd:` refs |
 | PRD "Feature catalog" block | PRD → feature trace | Generated | `governance_lint.py prd-sync`; never hand-edit |
 | `docs/adr/NNNN-*.md` | Why a hard-to-reverse decision was made | Proposer | One ADR per decision; an amendment may cite one |
-| `CHANGELOG.md` | What shipped | release-please | Generated from Conventional Commits; never hand-edit |
+| `CHANGELOG.md` | What shipped before the move to bamr87/amrchy | The original repository | Frozen at the move; never hand-edit |
 
 ## 6. Change process
 
@@ -73,7 +73,7 @@ When two documents disagree, the higher one wins and the lower one is fixed in t
 make
 ```
 
-plus the shared fleet gate `bamr87/bamr87/.github/workflows/standard-ci.yml@v2`.
+run in this directory, and by `.github/workflows/zer0-kernel.yml` at the root of bamr87/amrchy on every pull request and push that touches it.
 
 ## 8. Amendments
 

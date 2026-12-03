@@ -3,7 +3,8 @@
 # `prd:` links each feature to PRD.md requirements. The PRD "Feature catalog" block is generated:
 #   python3 <bamr87/bamr87>/tools/governance_lint.py prd-sync . --write
 schema: features/v1
-repo: bamr87/zer0-kernel
+# The catalog of zer0-kernel/ inside bamr87/amrchy (bamr87/zer0-kernel until 2026-12-03).
+repo: bamr87/amrchy
 
 features:
   - id: ZK-001
@@ -67,13 +68,13 @@ features:
     tags: [phase-3]
     date: 2026-10-28
   - id: ZK-007
-    title: "Standard CI gate"
-    description: "Every push and PR runs the fleet's shared standard-ci gate."
+    title: "Kernel build gate"
+    description: "Every pull request and push to main that touches zer0-kernel/ builds the kernel with make (the build job of the fleet standard CI it ran as bamr87/zer0-kernel)."
     implemented: true
     status: shipped
     prd: [NFR1]
     surface: infra
-    link: .github/workflows/ci.yml
+    link: ../.github/workflows/zer0-kernel.yml
     tags: [ci]
     date: 2026-10-28
   - id: ZK-008

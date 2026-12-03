@@ -4,7 +4,7 @@
 
 From the boot sector up: a freestanding C kernel that boots under QEMU, then grows memory management, interrupts, a scheduler and a tiny shell.
 
-**Status:** foundation (phase 1). Part of the [bamr87 fleet](https://github.com/bamr87/bamr87).
+**Status:** foundation (phase 1). Lives in [bamr87/amrchy](https://github.com/bamr87/amrchy) under `zer0-kernel/` since 2026-12-03. It was [bamr87/zer0-kernel](https://github.com/bamr87/zer0-kernel), now archived, whose full history came with it. Part of the [bamr87 fleet](https://github.com/bamr87/bamr87).
 
 ## Goals
 
@@ -26,12 +26,13 @@ Systems-depth companion to bashos and kvlite; the zer0 brand's lowest layer.
 ## Quick start
 
 ```bash
-make
+make                  # in this directory
+make -C zer0-kernel   # from the root of bamr87/amrchy
 ```
 
 ## How it grows
 
-The roadmap lives in [PRD.md](PRD.md) and [features/features.yml](features/features.yml) (ids `ZK-NNN`, most `status: planned`). Work arrives as pull requests from the hub's evolution and fan-out loops, the `@claude` handler, or the local `evolve` lane (off until `EVOLVE_ENABLED=true`). A human merges every PR. Rules: [docs/constitution.md](docs/constitution.md) · agent guide: [AGENTS.md](AGENTS.md).
+The roadmap lives in [PRD.md](PRD.md) and [features/features.yml](features/features.yml) (ids `ZK-NNN`, most `status: planned`). Work arrives as pull requests to bamr87/amrchy that touch `zer0-kernel/`, and [bamr87/amrchy's issues](https://github.com/bamr87/amrchy/issues) hold the open work. `.github/workflows/zer0-kernel.yml` at the repository root builds the kernel on every such pull request. A human merges every PR. Rules: [docs/constitution.md](docs/constitution.md) · agent guide: [AGENTS.md](AGENTS.md).
 
 ## License
 

@@ -45,6 +45,10 @@ Source stays in upstream's naming so syncs stay mergeable; `bin/rebrand` applies
 
 A product built on this framework (bashOS is the first) adds its own setup as a layer: `install/layers/<name>/system.sh` and `user.sh`, copied in by the product's build and run last by the installer. Nothing lives under `install/layers/` in this repo. [`docs/layers.md`](docs/layers.md) is the contract; change the framework there rather than inside a layer.
 
+# zer0-kernel
+
+`zer0-kernel/` is a separate project that lives in this repository: a hobby x86_64 kernel in freestanding C, booted with Multiboot2 under QEMU, imported from bamr87/zer0-kernel with its full history. Its own [`zer0-kernel/AGENTS.md`](zer0-kernel/AGENTS.md) and constitution govern it. The rules in this file (bash style, command naming, tests) do not apply there, and nothing in Omarchy depends on it. `.github/workflows/zer0-kernel.yml` builds it when it changes.
+
 # Style
 
 - In markdown documents (`plans/`, `docs/`, `manual/`), write full lines — no hard wrapping at 80 columns; break only at structural boundaries like headings and list items

@@ -2,7 +2,7 @@
 
 > A hobby operating-system kernel in C, booted with Multiboot2 on QEMU.
 
-Open work is tracked in [GitHub Issues](https://github.com/bamr87/zer0-kernel/issues) and as `status: planned` entries in [features/features.yml](features/features.yml).
+Open work is tracked in [bamr87/amrchy's GitHub Issues](https://github.com/bamr87/amrchy/issues) and as `status: planned` entries in [features/features.yml](features/features.yml).
 
 ## 1. Overview
 
@@ -12,6 +12,7 @@ From the boot sector up: a freestanding C kernel that boots under QEMU, then gro
 | --- | --- | --- |
 | 0.1 | 2026-10-28 | Initial requirements and phased roadmap (repo foundation). |
 | 0.2 | 2026-11-16 | Added §1.1 missions (amendment record in docs/amendments/). |
+| 0.3 | 2026-12-03 | Moved into bamr87/amrchy under `zer0-kernel/`; NFR1 names the build workflow at that repository's root (amendment 0003). |
 
 ## 1.1 Missions
 
@@ -40,7 +41,7 @@ Non-goals (near term): production hosting, paid services, anything outside the r
 ## 3. Users
 
 - The maintainer, learning freestanding c and linker scripts, x86_64 boot, paging and interrupts by building.
-- Fleet agents (hub evolution loop, backlog fan-out, `evolve` lane) that grow the repo one reviewed PR at a time.
+- Agents working in bamr87/amrchy that grow the kernel one reviewed PR at a time.
 - Fleet tie-in: Systems-depth companion to bashos and kvlite; the zer0 brand's lowest layer.
 
 ## 4. Requirements
@@ -64,7 +65,7 @@ Phases are the build order: an agent picks the earliest unserved requirement fir
 
 ### 4.4 Non-functional
 
-- NFR1: CI (`.github/workflows/ci.yml`, the fleet standard gate) passes on every PR.
+- NFR1: CI (`.github/workflows/zer0-kernel.yml` at the root of bamr87/amrchy, which builds the kernel) passes on every PR that touches it.
 - NFR2: No secrets or credentials are committed; configuration comes from environment variables.
 - NFR3: Autonomous lanes are off by default, open pull requests only, and never merge.
 
@@ -81,7 +82,7 @@ Every user-facing capability has a stable id in the feature catalog [`features/f
 | [ZK-004](features/features.yml) | IDT, exceptions and timer interrupts | planned | [`PRD.md`](PRD.md) | FR4 |
 | [ZK-005](features/features.yml) | Paging and physical frame allocator | planned | [`PRD.md`](PRD.md) | FR5 |
 | [ZK-006](features/features.yml) | Round-robin scheduler and a minimal shell | planned | [`PRD.md`](PRD.md) | FR6 |
-| [ZK-007](features/features.yml) | Standard CI gate | shipped | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | NFR1 |
+| [ZK-007](features/features.yml) | Kernel build gate | shipped | [`../.github/workflows/zer0-kernel.yml`](../.github/workflows/zer0-kernel.yml) | NFR1 |
 | [ZK-008](features/features.yml) | Constitution missions | planned | [`docs/constitution.md`](docs/constitution.md) · [`PRD.md`](PRD.md) | MR1 |
 
 **Requirement → feature trace**

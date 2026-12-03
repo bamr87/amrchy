@@ -43,6 +43,8 @@ fork_owned = [
   "bin/omarchy-hyprland-window-float-toggle",
   "test/ui-audit",
   "test/ui-audit-ocr",
+  "zer0-kernel/",
+  ".github/workflows/zer0-kernel.yml",
 ]
 
 # Upstream changes this fork leaves out, as regular expressions prefixed "subject:" or "path:".
