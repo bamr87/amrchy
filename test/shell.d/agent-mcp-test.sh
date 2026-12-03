@@ -161,7 +161,7 @@ jq -e '.permissions.allow == ["Bash(git status)"] and .permissions.deny == ["Rea
 pass "omarchy agent mcp adds and removes the server and its rules, leaving the user's settings as they were"
 
 agent_mcp add --quiet claude
-[[ $(adds) == 1 ]] || fail "once removed by hand, installing or choosing an agent doesn't add the tools back" "$(cat "$calls")"
+[[ $(adds) == 1 ]] || fail "once removed by hand, choosing an agent doesn't add the tools back" "$(cat "$calls")"
 agent_mcp add claude >/dev/null
 [[ $(adds) == 2 ]] || fail "adding by hand adds them again" "$(cat "$calls")"
 echo 'not json' >"$settings"

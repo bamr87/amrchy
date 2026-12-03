@@ -2,7 +2,7 @@
 
 # omarchy:summary=Give coding agents this desktop as tools, over MCP
 # omarchy:subcommand=add [claude|codex...] — Hand Omarchy's tools to the agents, every installed one by default
-# omarchy:subcommand=remove [claude|codex...] — Take them away, and stop adding them to agents installed later
+# omarchy:subcommand=remove [claude|codex...] — Take them away, and stop adding them to agents chosen later
 # omarchy:subcommand=status — Show which agents have them
 # omarchy:subcommand=log [lines] — Show what agents changed through them, newest last
 # omarchy:examples=omarchy agent mcp add | omarchy agent mcp add claude | omarchy agent mcp log 50
@@ -23,7 +23,7 @@ supported=(claude codex)
 # but what they show can be private, so they ask.
 allowed_tools=(status commands command_help hyprland notify)
 audit_log="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/mcp/audit.jsonl"
-# Set by remove: installing or choosing an agent adds the tools on its own
+# Set by remove: choosing an agent as the default adds the tools on its own
 # (add --quiet), and stops doing so once they were taken away. Adding them
 # by hand clears it.
 off_flag="$HOME/.local/state/omarchy/toggles/agent-mcp-off"
@@ -154,7 +154,7 @@ status() {
       echo "$(name_of "$agent"): doesn't have them (omarchy agent mcp add $agent)"
     fi
   done
-  [[ -e $off_flag ]] && echo "Taken away by hand: installing or choosing an agent won't add them back."
+  [[ -e $off_flag ]] && echo "Taken away by hand: choosing an agent won't add them back."
   if [[ -f $audit_log ]]; then
     echo "$(wc -l <"$audit_log") actions logged in $audit_log"
   fi
