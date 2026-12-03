@@ -39,6 +39,10 @@ concurrency:
 
 jobs:
   prepare:
+    # Upstream-only: this fork has no quattro branch and no MUSE_API_KEY /
+    # I18N_SYNC_TOKEN, so every run failed at checkout. Every later job needs
+    # prepare to succeed, so this one guard skips the whole pipeline here.
+    if: github.repository == 'omacom/omarchy'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
