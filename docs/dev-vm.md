@@ -27,3 +27,23 @@ The images ask for the account password on `sudo`. The VM is a throwaway for dev
 ## Viewing it from another machine
 
 The VNC port listens on this machine's localhost only. From a Mac connected through VS Code's Remote-SSH, forward port 5905 in the Ports view and open `vnc://localhost:5905`; without VS Code, `ssh -N -L 5905:localhost:5905 <this machine>` does the same.
+
+## Auditing the desktop
+
+`bin/dev-vm audit` (`test/ui-audit`) looks the desktop over the way a person would, with the VM's real pointer and keyboard: it opens every default app tiled and floating and closes it from its titlebar's close button, and opens every shell surface with its hotkey or command, checking that it appears and leaves on Escape, and on a click outside it for menus and panels. The shell surfaces are seen twice, in the current theme and in a light one. Every step leaves a screenshot. Results go to `results.tap` and `report.md` under `~/.local/share/dev-vm/audits/<time>/`, with `audits/latest` pointing at the newest; `code ~/.local/share/dev-vm/audits/latest/report.md` opens the report beside the screenshots. `--only <regex>` reruns the steps whose names match (`app-folio`, `surface-panel-`), and `--themes "<dark>,<light>"` picks the themes.
+
+Each app is put in the state under test the way a user does it, with Super + T's toggle, since some open floating by a rule of their own, and is then closed by a click on its titlebar's close button, or on the close button it draws itself when it has no titlebar. Three kinds are reported for review rather than clicked: an app a rule opens full screen (Moonlight, RetroArch) has no window chrome by design; the Chromium browsers draw their own header; and an app whose launcher opens an overlay rather than a window (Omasnap's capture) is held to leaving on Escape. The power panel is skipped on a machine without a battery, where the bar does not show it.
+
+The right and middle buttons, and the wheel, are checked against what the manual promises for them: each bar widget's right, middle, and scroll actions (`manual/05-the-top-bar.md`), the dock's and app grid's menus and middle-click (`manual/04-navigation.md`), dismissing a notification (`manual/10-notices.md`), the background's right double-click, and a desktop icon's menu. Widgets are found through the shell's own geometry (`omarchy-shell shell debugBarGeometry`, `omarchy-shell omarchy.dock debugGeometry`, `omarchy-shell omarchy.desktop-icons debugGeometry`) and text on screen through OCR (`test/ui-audit-ocr`, in the VM), so a check clicks what a person would see. Each menu opened is also held to leaving on Escape and on a click away. A problem known and left to upstream is listed as TAP's `# TODO`, so it shows on every run without failing it. The audit puts back what its clicks change, the clock's format and the volume.
+
+The checks cover what a script can see. The screenshots are for the rest; each one is held to the same list:
+
+- **Every window can be closed with the pointer.** Every window has a titlebar with minimize, maximize, tile, and close buttons, tiled or floating, unless it draws its own frame with its own close button (Chromium browsers). The manual says so in `manual/04-navigation.md`.
+- **Every overlay can be left without the keyboard.** A menu or panel closes on Escape and on a click outside it, and nothing stays on screen once it is gone.
+- **Text fits.** No label is clipped, overlaps another, or runs out of its box; long names elide with an ellipsis.
+- **Every glyph draws.** No empty boxes or question marks where an icon belongs; the `omarchy` icon font and the Nerd Font glyphs render.
+- **Colors follow the theme.** In the light theme as in the dark one, every surface takes the theme's colors: no dark panel left on a light theme, no text the same color as its background.
+- **What is clickable looks clickable.** Buttons and rows show a hover state and a pointer cursor; nothing that acts on a click is indistinguishable from plain text.
+- **The manual holds.** What the screenshot shows matches what the manual says about that surface.
+
+The loop: run the audit, read `results.tap` and the screenshots against the list, fix what fails while `bin/dev-vm watch` puts each change in the VM, and rerun the failing steps with `--only` until they pass. Then run the whole audit once more, since a fix in shared code can move something else.

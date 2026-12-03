@@ -5,7 +5,14 @@ o.bind("SUPER + Q", "Close window", hl.dsp.window.close())
 o.bind("CTRL + ALT + DELETE", "Close all windows", "omarchy-hyprland-window-close-all")
 
 o.bind("SUPER + J", "Toggle window split", hl.dsp.layout("togglesplit"))
-o.bind("SUPER + T", "Toggle window floating/tiling", hl.dsp.window.float({ action = "toggle" }))
+-- amrchy: o.toggle_floating gives a floated window a place in view (see
+-- default/hypr/workspace-modes.lua), where Hyprland's own toggle makes it as
+-- big as the screen.
+local function toggle_floating()
+  o.toggle_floating()
+end
+o.bind_commands[toggle_floating] = "omarchy-hyprland-window-float-toggle"
+o.bind("SUPER + T", "Toggle window floating/tiling", toggle_floating)
 o.bind("SUPER + F", "Full screen", hl.dsp.window.fullscreen({ mode = "fullscreen" }))
 o.bind("SUPER + CTRL + F", "Tiled full screen", "omarchy-hyprland-window-tiled-fullscreen-toggle")
 o.bind("SUPER + ALT + F", "Full width", hl.dsp.window.fullscreen({ mode = "maximized" }))

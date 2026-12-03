@@ -1,0 +1,3 @@
+-- Titlebars on floating windows only, as upstream Omarchy has them, rather than
+-- on every window. default/hypr/workspace-modes.lua reads whether this file is
+-- in place; it sets nothing itself.

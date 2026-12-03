@@ -1,0 +1,749 @@
+#!/bin/bash
+
+# Looks the desktop over the way a person would, in the dev VM (bin/dev-vm):
+# opens every default app and every shell surface with the keys and commands
+# a user has, photographs each, and checks what a script can see. A window
+# closes from its titlebar's close button, tiled and floating; a menu or panel
+# appears, and leaves on Escape and on a click outside it. The shell surfaces
+# are seen in a dark theme and a light one. The screenshots are the evidence
+# for the rest, which docs/dev-vm.md lists under "Auditing the desktop".
+#
+#   test/ui-audit [--only <regex>] [--themes "<dark>,<light>"] [out-dir]
+#
+# Results go to <out-dir>/results.tap and <out-dir>/report.md, with every
+# screenshot beside them; out-dir defaults to the VM's audits/<time>, linked
+# from audits/latest. It drives the VM's real pointer and keyboard, so leave
+# them alone while it runs. It works on workspace 9 and puts back the
+# workspace and theme it found.
+
+set -uo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+DEV_VM="$ROOT/bin/dev-vm"
+VM_DIR=${DEV_VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/dev-vm}
+
+only=""
+themes=""
+out=""
+while (( $# > 0 )); do
+  case "$1" in
+    --only) only=$2; shift 2 ;;
+    --themes) themes=$2; shift 2 ;;
+    -h | --help) sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) out=$1; shift ;;
+  esac
+done
+
+if [[ -z $out ]]; then
+  out="$VM_DIR/audits/$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$out"
+  ln -sfn "$out" "$VM_DIR/audits/latest"
+fi
+mkdir -p "$out"
+results="$out/results.tap"
+report="$out/report.md"
+: >"$results"
+
+count=0
+failures=0
+theme_label=""
+theme_suffix=""
+
+vm() {
+  "$DEV_VM" ssh "$*" </dev/null
+}
+
+wanted() {
+  [[ -z $only || $1 =~ $only ]]
+}
+
+# status is "ok", "not ok", or "todo": a known problem, listed as TAP's
+# "# TODO" so it stays in sight on every run without failing it.
+record() {
+  local status=$1 description=$2 detail=${3:-}
+  count=$(( count + 1 ))
+  if [[ $status == "ok" ]]; then
+    printf 'ok %d - %s\n' "$count" "$description" | tee -a "$results"
+  elif [[ $status == "todo" ]]; then
+    printf 'not ok %d - %s # TODO %s\n' "$count" "$description" "$detail" | tee -a "$results"
+  else
+    failures=$(( failures + 1 ))
+    printf 'not ok %d - %s%s\n' "$count" "$description" "${detail:+ ($detail)}" | tee -a "$results"
+  fi
+}
+
+# A row of the report: what was looked at, what the checks said, the picture.
+row() {
+  printf '| %s | %s | ![%s](%s) |\n' "$1" "$2" "$1" "$3" >>"$report"
+}
+
+section() {
+  printf '\n## %s\n\n| What | Checks | Screenshot |\n| --- | --- | --- |\n' "$1" >>"$report"
+}
+
+shot() {
+  "$DEV_VM" screenshot "$out/$1.png" >/dev/null
+}
+
+wait_until() {
+  local seconds=$1
+  shift
+  local deadline=$(( SECONDS + seconds ))
+  until "$@"; do
+    (( SECONDS < deadline )) || return 1
+    sleep 0.4
+  done
+}
+
+# Each layer surface as "namespace WxH": a surface that grows in place, as the
+# notification history does in the notifications' own layer, shows as a new
+# entry too.
+layers() {
+  vm 'hyprctl layers -j | jq -r "[.. | objects | select(has(\"namespace\")) | \"\(.namespace) \(.w)x\(.h)\"] | unique | .[]"'
+}
+
+# The layer surfaces present now that were not in the list given.
+new_layers() {
+  comm -13 <(sort <<<"$1") <(layers | sort) | grep . || true
+}
+
+layer_gone() {
+  ! layers | grep -qxF "$1"
+}
+
+focus_workspace() {
+  vm "hyprctl dispatch 'hl.dsp.focus({ workspace = \"$1\" })'" >/dev/null
+}
+
+window_info() {
+  vm "hyprctl clients -j | jq -c '.[] | select(.address == \"$1\") | {x: .at[0], y: .at[1], w: .size[0], h: .size[1], class, floating, fullscreen, workspace: .workspace.id, title}'"
+}
+
+window_gone() {
+  [[ -z $(window_info "$1") ]]
+}
+
+close_window() {
+  vm "hyprctl dispatch 'hl.dsp.window.close({ window = \"address:$1\" })'" >/dev/null
+}
+
+# Puts the stage back before each step, so one step's leftovers cannot
+# stand in the way of the next: no open menu or overlay, no window on the
+# audit's workspace, and the pointer off every surface.
+reset_stage() {
+  "$DEV_VM" key esc
+  vm "omarchy-menu close >/dev/null 2>&1; for a in \$(hyprctl clients -j | jq -r '.[] | select(.workspace.id == 9) | .address'); do hyprctl dispatch \"hl.dsp.window.close({ window = \\\"address:\$a\\\" })\" >/dev/null; done"
+  wait_until 8 stage_clear || true
+  "$DEV_VM" move 960 540
+}
+
+stage_clear() {
+  [[ $(vm "hyprctl clients -j | jq '[.[] | select(.workspace.id == 9)] | length'") == "0" ]]
+}
+
+# Launches an app by desktop id the way the shell does, from Hyprland, and
+# prints the address of its main window: the largest of the windows it opens,
+# so a tip or warning shown beside it at startup is not taken for the app.
+open_app() {
+  local before after
+  before=$(vm "hyprctl clients -j | jq -r '.[].address'")
+  vm "hyprctl dispatch 'hl.dsp.exec_cmd(\"uwsm-app -- $1.desktop\")'" >/dev/null
+  for _ in $(seq 1 40); do
+    after=$(vm "hyprctl clients -j | jq -r '.[].address'")
+    if [[ -n $(comm -13 <(sort <<<"$before") <(sort <<<"$after")) ]]; then
+      sleep 2.5
+      vm "hyprctl clients -j | jq -r --argjson old '$(jq -R . <<<"$before" | jq -sc .)' '[.[] | select(.address as \$a | \$old | index(\$a) | not)] | max_by(.size[0] * .size[1]) | .address'"
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+# Clicks where a window's close button is and says which one closed it:
+# "titlebar" for the titlebar's, the rightmost of its buttons, 20 px wide and
+# 10 px in from the right edge, centered in the 30 px bar, which Hyprland
+# places above the position it reports for the window; "own frame" for one
+# the app draws itself at its top right corner, tried when there is no
+# titlebar to click. Prints nothing when neither closed it.
+close_with_pointer() {
+  local info x y
+  info=$(window_info "$1")
+  x=$(jq -r '.x + .w - 21' <<<"$info")
+  y=$(jq -r '.y - 15' <<<"$info")
+  # A window with no titlebar sits right under the top bar, where this would
+  # click the bar instead.
+  if (( y > bar_bottom )); then
+    "$DEV_VM" click "$x" "$y"
+    if wait_until 6 window_gone "$1"; then
+      echo "titlebar"
+      return 0
+    fi
+  fi
+  y=$(jq -r '.y + 15' <<<"$info")
+  "$DEV_VM" click "$x" "$y"
+  if wait_until 6 window_gone "$1"; then
+    echo "own frame"
+    return 0
+  fi
+  return 1
+}
+
+audit_app() {
+  local id=$1 state=$2 address name closer info
+  name="app-$id-$state"
+  wanted "$name" || return 0
+  reset_stage
+  local before overlay
+  before=$(layers)
+  if ! address=$(open_app "$id"); then
+    # A capture tool, say, opens an overlay over the screen rather than a
+    # window; then it is held to what an overlay owes: leaving on Escape.
+    overlay=$(new_layers "$before" | head -n 1)
+    shot "$name"
+    if [[ -n $overlay ]]; then
+      "$DEV_VM" key esc
+      if wait_until 4 layer_gone "$overlay"; then
+        record ok "$id opens an overlay (${overlay% *}) that leaves on Escape ($state)"
+        row "$id ($state)" "opens an overlay: Escape closes: yes" "$name.png"
+      else
+        record "not ok" "$id opens an overlay that leaves on Escape ($state)" "${overlay% *} still up"
+        row "$id ($state)" "opens an overlay: Escape closes: **no**" "$name.png"
+      fi
+      return
+    fi
+    record "not ok" "$id opens a window ($state)" "nothing appeared"
+    row "$id ($state)" "opens: **no**" "$name.png"
+    return
+  fi
+  # An app a rule sends to a workspace of its own is brought to this one, so
+  # the pointer can reach it.
+  if [[ $(jq -r .workspace <<<"$(window_info "$address")") != "9" ]]; then
+    vm "hyprctl dispatch 'hl.dsp.window.move({ workspace = \"9\", follow = false, window = \"address:$address\" })'" >/dev/null
+    sleep 1
+  fi
+  info=$(window_info "$address")
+  # Brought to the state under test the way a user does it, since some apps
+  # open floating by a rule of their own: Super + T and the titlebar's tile
+  # button both run this toggle.
+  if [[ $(jq -r .fullscreen <<<"$info") == "0" && $(jq -r .floating <<<"$info") != "$([[ $state == "floating" ]] && echo true || echo false)" ]]; then
+    vm "omarchy-hyprland-window-float-toggle $address" >/dev/null
+    sleep 1.5
+    info=$(window_info "$address")
+  fi
+  shot "$name"
+  # Apps a rule opens full screen (Moonlight, RetroArch) have no window chrome
+  # by design, and the Chromium browsers draw their own header (see
+  # manual/04-navigation.md): both are for the screenshot to settle.
+  if [[ $(jq -r .fullscreen <<<"$info") != "0" ]]; then
+    record ok "$id opens full screen, without window chrome by design ($state, review the screenshot)"
+    row "$id ($state)" "full screen by design: review" "$name.png"
+    close_window "$address"
+    wait_until 8 window_gone "$address" || true
+    return
+  fi
+  if [[ $(jq -r .class <<<"$info") =~ ^((google-)?[cC]hrom(e|ium)|[bB]rave-(browser|origin)|[mM]icrosoft-edge|Vivaldi-stable|helium)$ ]]; then
+    record ok "$id draws its own header ($state, review the screenshot for a way to close it)"
+    row "$id ($state)" "own header: review" "$name.png"
+    close_window "$address"
+    wait_until 8 window_gone "$address" || true
+    return
+  fi
+  if closer=$(close_with_pointer "$address"); then
+    record ok "$id closes with the pointer, from its $closer close button ($state)"
+    row "$id ($state)" "closes with the pointer: $closer" "$name.png"
+  else
+    record "not ok" "$id closes with the pointer ($state)" "neither a titlebar nor its own close button closed it"
+    row "$id ($state)" "closes with the pointer: **no**" "$name.png"
+    close_window "$address"
+    wait_until 8 window_gone "$address" || true
+  fi
+}
+
+# Opens a surface, photographs it, and checks it leaves on Escape; menus and
+# panels are also opened a second time to check a click outside closes them.
+# how is "key" (QEMU key names) or "cmd" (a command in the session).
+audit_surface() {
+  local name=$1 how=$2 what=$3 outside=${4:-no} before surface checks
+  wanted "surface-$name" || return 0
+  reset_stage
+  before=$(layers)
+  open_surface "$how" "$what"
+  if ! wait_until 6 has_new_layer "$before"; then
+    record "not ok" "$name opens$theme_label" "no new surface"
+    shot "surface-$name$theme_suffix"
+    row "$name$theme_label" "opens: **no**" "surface-$name$theme_suffix.png"
+    "$DEV_VM" key esc
+    return
+  fi
+  surface=$(new_layers "$before" | head -n 1)
+  sleep 0.8
+  shot "surface-$name$theme_suffix"
+  checks="opens as ${surface% *}"
+  record ok "$name opens$theme_label"
+
+  "$DEV_VM" key esc
+  if wait_until 4 layer_gone "$surface"; then
+    record ok "$name leaves on Escape$theme_label"
+    checks+="; Escape closes: yes"
+  else
+    record "not ok" "$name leaves on Escape$theme_label" "$surface still up"
+    checks+="; Escape closes: **no**"
+    vm 'omarchy-menu close' >/dev/null 2>&1 || true
+    "$DEV_VM" key esc
+    wait_until 4 layer_gone "$surface" || true
+  fi
+
+  if [[ $outside == "outside" ]]; then
+    before=$(layers)
+    open_surface "$how" "$what"
+    if wait_until 6 has_new_layer "$before"; then
+      sleep 0.6
+      "$DEV_VM" click 1500 950
+      if wait_until 4 layer_gone "$surface"; then
+        record ok "$name leaves on a click outside it$theme_label"
+        checks+="; click outside closes: yes"
+      else
+        record "not ok" "$name leaves on a click outside it$theme_label" "$surface still up"
+        checks+="; click outside closes: **no**"
+        "$DEV_VM" key esc
+        wait_until 4 layer_gone "$surface" || true
+      fi
+    fi
+  fi
+  row "$name$theme_label" "$checks" "surface-$name$theme_suffix.png"
+}
+
+has_new_layer() {
+  [[ -n $(new_layers "$1") ]]
+}
+
+open_surface() {
+  if [[ $1 == "key" ]]; then
+    "$DEV_VM" key "$2"
+  else
+    vm "$2" >/dev/null 2>&1
+  fi
+}
+
+# Submenus open from a command and go back to their parent on Escape, so each
+# is photographed and closed rather than checked for leaving.
+audit_submenu() {
+  local route=$1 name="menu-$1"
+  wanted "surface-$name" || return 0
+  reset_stage
+  vm "omarchy-menu summon $route" >/dev/null 2>&1
+  sleep 1.2
+  shot "surface-$name$theme_suffix"
+  vm 'omarchy-menu close' >/dev/null 2>&1
+  sleep 0.5
+  row "$route menu$theme_label" "photographed" "surface-$name$theme_suffix.png"
+}
+
+audit_surfaces() {
+  section "Shell surfaces$theme_label"
+  if wanted "surface-desktop"; then
+    shot "surface-desktop$theme_suffix"
+    row "desktop$theme_label" "photographed" "surface-desktop$theme_suffix.png"
+  fi
+  audit_surface menu key meta_l-spc outside
+  audit_surface apps key meta_l-alt-spc
+  audit_surface keybindings key meta_l-k outside
+  audit_surface system-menu key meta_l-esc outside
+  audit_surface capture-menu key meta_l-ctrl-c outside
+  audit_surface toggle-menu key meta_l-ctrl-o outside
+  audit_surface hardware-menu key meta_l-ctrl-h outside
+  audit_surface emojis key meta_l-ctrl-e
+  audit_surface clipboard key meta_l-ctrl-v
+  audit_surface background-picker key meta_l-ctrl-spc
+  audit_surface theme-picker key meta_l-shift-ctrl-spc
+  # The history opens inside the notifications' own surface, which is always
+  # up at the same size, so it is photographed rather than detected.
+  if wanted "surface-notification-history"; then
+    reset_stage
+    "$DEV_VM" key meta_l-shift-alt-comma
+    sleep 1.2
+    shot "surface-notification-history$theme_suffix"
+    "$DEV_VM" key meta_l-shift-alt-comma
+    row "notification history$theme_label" "photographed" "surface-notification-history$theme_suffix.png"
+  fi
+  local panel
+  for panel in network audio bluetooth monitor agents; do
+    audit_surface "panel-$panel" cmd "omarchy-shell omarchy.$panel open" outside
+  done
+  # The power panel belongs to the battery widget, which a machine without a
+  # battery does not show.
+  if vm 'omarchy-battery-present'; then
+    audit_surface panel-power cmd "omarchy-shell omarchy.power open" outside
+  elif wanted "surface-panel-power"; then
+    count=$(( count + 1 ))
+    printf 'ok %d - panel-power%s # SKIP no battery\n' "$count" "$theme_label" | tee -a "$results"
+  fi
+  local route
+  for route in appearance trigger setup install remove update learn system; do
+    audit_submenu "$route"
+  done
+  if wanted "surface-notification"; then
+    vm "omarchy-notification-send 'UI audit' 'A notification, to see how one looks.'" >/dev/null
+    sleep 1.5
+    shot "surface-notification$theme_suffix"
+    vm "omarchy-shell notifications dismissAll" >/dev/null 2>&1 || true
+    row "notification$theme_label" "photographed" "surface-notification$theme_suffix.png"
+  fi
+}
+
+# --- right and middle clicks ---------------------------------------------
+
+ocr_has() {
+  vm "bash ~/omarchy/test/ui-audit-ocr has '$1'"
+}
+
+ocr_find() {
+  vm "bash ~/omarchy/test/ui-audit-ocr find '$1'"
+}
+
+clients() {
+  vm "hyprctl clients -j | jq -r '.[].address'"
+}
+
+new_client() {
+  [[ -n $(comm -13 <(sort <<<"$1") <(clients | sort)) ]]
+}
+
+notification_count() {
+  vm 'omarchy-shell notifications count'
+}
+
+count_is() {
+  [[ $(notification_count) == "$1" ]]
+}
+
+# The centre of a bar widget, from the shell's own account of the bar.
+bar_widget() {
+  vm 'omarchy-shell shell debugBarGeometry' |
+    jq -r --arg id "$1" '[.[] | select(.id == $id and .width > 0)][0] | select(.) | "\(.x + (.width / 2 | floor)) \(.y + (.height / 2 | floor))"'
+}
+
+# The centre of a dock slot on screen: the pointer goes to the screen's bottom
+# edge first, as a person's would, since the dock may hide until it does.
+dock_slot() {
+  local origin
+  "$DEV_VM" move 960 "$(( screen_height - 1 ))"
+  wait_until 4 dock_out || true
+  origin=$(vm "hyprctl layers -j | jq -r '[.. | objects | select(.namespace? == \"omarchy-dock\")][0] | \"\(.x) \(.y)\"'")
+  vm 'omarchy-shell omarchy.dock debugGeometry' |
+    jq -r --arg id "$1" --argjson ox "${origin% *}" --argjson oy "${origin#* }" \
+      '[.[] | select(.id == $id)][0] | select(.) | "\(.x + $ox + (.width / 2 | floor)) \(.y + $oy + (.height / 2 | floor))"'
+}
+
+# The dock is out once its slots lie inside its window and have stopped
+# moving: a press on a slot still sliding in wanders under the pointer, and
+# the dock takes a press that wanders for the start of a drag, not a click.
+dock_out() {
+  local height first second
+  height=$(vm "hyprctl layers -j | jq -r '[.. | objects | select(.namespace? == \"omarchy-dock\")][0].h'")
+  first=$(vm 'omarchy-shell omarchy.dock debugGeometry')
+  sleep 0.3
+  second=$(vm 'omarchy-shell omarchy.dock debugGeometry')
+  [[ $first == "$second" ]] &&
+    jq -e --argjson h "${height:-0}" 'length > 0 and all(.[]; .y + .height <= $h)' <<<"$second" >/dev/null
+}
+
+# One right or middle click, or a turn of the wheel, held to what it should
+# do. what is "window" (a window opens), "surface" (a menu, panel or picker
+# opens), "text:<regex>" (the screen then shows it), "notification" (one more
+# notification), or "change:<command>" (that command's answer changes).
+pointer_check() {
+  local name=$1 description=$2 x=$3 y=$4 button=$5 what=$6
+  local before_clients before_layers before_count before_value passed=0
+  wanted "pointer-$name" || return 0
+  if [[ -z $x || -z $y ]]; then
+    record "not ok" "$description" "nothing to click: it is not on screen"
+    row "$description" "not on screen" ""
+    return
+  fi
+  before_clients=$(clients)
+  before_layers=$(layers)
+  before_count=$(notification_count)
+  [[ $what != change:* ]] || before_value=$(vm "${what#change:}")
+  case "$button" in
+    scroll-up) "$DEV_VM" scroll "$x" "$y" up ;;
+    scroll-down) "$DEV_VM" scroll "$x" "$y" down ;;
+    *) "$DEV_VM" click "$x" "$y" "$button" ;;
+  esac
+  case "$what" in
+    window) wait_until 10 new_client "$before_clients" && passed=1 ;;
+    surface) wait_until 6 has_new_layer "$before_layers" && passed=1 ;;
+    text:*) wait_until 6 ocr_has "${what#text:}" && passed=1 ;;
+    notification) wait_until 15 count_is "$(( before_count + 1 ))" && passed=1 ;;
+    change:*) wait_until 6 value_changed "${what#change:}" "$before_value" && passed=1 ;;
+  esac
+  shot "pointer-$name"
+  if (( passed )); then
+    record ok "$description"
+    row "$description" "yes" "pointer-$name.png"
+  else
+    record "not ok" "$description" "nothing of that happened"
+    row "$description" "**no**" "pointer-$name.png"
+  fi
+}
+
+value_changed() {
+  [[ $(vm "$1") != "$2" ]]
+}
+
+# A right-click can change the user's settings (the clock's format) or the
+# volume; the audit puts both back as it found them.
+save_settings() {
+  vm 'mkdir -p ~/.cache/ui-audit && cp ~/.config/omarchy/shell.json ~/.cache/ui-audit/shell.json && wpctl get-volume @DEFAULT_AUDIO_SINK@ | cut -d" " -f2 >~/.cache/ui-audit/volume' >/dev/null 2>&1 || true
+}
+
+restore_settings() {
+  vm 'if [[ -f ~/.cache/ui-audit/shell.json ]]; then cp ~/.cache/ui-audit/shell.json ~/.config/omarchy/shell.json && omarchy-shell shell reloadConfig; fi; if [[ -s ~/.cache/ui-audit/volume ]]; then wpctl set-volume @DEFAULT_AUDIO_SINK@ "$(cat ~/.cache/ui-audit/volume)"; fi' >/dev/null 2>&1 || true
+}
+
+text_gone() {
+  ! ocr_has "$1"
+}
+
+# A menu opened by a right-click leaves as an overlay does: on Escape, or on a
+# click away from it. how is "esc" or "outside"; text is what it shows.
+menu_leaves() {
+  local name=$1 description=$2 text=$3 how=$4 known=${5:-}
+  wanted "pointer-$name" || return 0
+  if [[ $how == "esc" ]]; then
+    "$DEV_VM" key esc
+  else
+    "$DEV_VM" click 1400 500
+  fi
+  if wait_until 5 text_gone "$text"; then
+    record ok "$description"
+    row "$description" "yes" ""
+  else
+    shot "pointer-$name"
+    if [[ -n $known ]]; then
+      record todo "$description" "$known"
+      row "$description" "**no**, known: $known" "pointer-$name.png"
+    else
+      record "not ok" "$description" "the menu stayed"
+      row "$description" "**no**" "pointer-$name.png"
+    fi
+    "$DEV_VM" click 1400 500
+  fi
+}
+
+# The centre of a desktop icon on screen, by desktop id.
+desktop_icon() {
+  local origin
+  origin=$(vm "hyprctl layers -j | jq -r '[.. | objects | select(.namespace? == \"omarchy-desktop-icons\")][0] | \"\(.x) \(.y)\"'")
+  [[ -n $origin && $origin != "null null" ]] || return 0
+  vm 'omarchy-shell omarchy.desktop-icons debugGeometry' |
+    jq -r --arg id "$1" --argjson ox "${origin% *}" --argjson oy "${origin#* }" \
+      '[.[] | select(.id == $id)][0] | select(.) | "\(.x + $ox + (.width / 2 | floor)) \(.y + $oy + (.height / 2 | floor))"'
+}
+
+audit_pointer() {
+  section "Right and middle clicks"
+  local x y before after
+  save_settings
+
+  # The top bar, as manual/05-the-top-bar.md has it.
+  reset_stage
+  read -r x y <<<"$(bar_widget omarchy.menu)"
+  pointer_check menu-right "Right-click the menu button: a new terminal" "$x" "$y" right window
+
+  reset_stage
+  read -r x y <<<"$(bar_widget omarchy.clock)"
+  pointer_check clock-right "Right-click the clock: the next label format" "$x" "$y" right "change:omarchy-bar get omarchy.clock format"
+  restore_settings
+  reset_stage
+  pointer_check clock-middle "Middle-click the clock: the time zone picker" "$x" "$y" middle surface
+
+  reset_stage
+  read -r x y <<<"$(bar_widget omarchy.weather)"
+  pointer_check weather-right "Right-click the weather: the full forecast as a notification" "$x" "$y" right notification
+  vm 'omarchy-shell notifications dismissAll' >/dev/null 2>&1 || true
+
+  reset_stage
+  read -r x y <<<"$(bar_widget omarchy.audio)"
+  pointer_check audio-right "Right-click the volume: mute" "$x" "$y" right "change:wpctl get-volume @DEFAULT_AUDIO_SINK@"
+  pointer_check audio-right-again "Right-click the volume again: unmute" "$x" "$y" right "change:wpctl get-volume @DEFAULT_AUDIO_SINK@"
+  reset_stage
+  pointer_check audio-middle "Middle-click the volume: the audio panel" "$x" "$y" middle surface
+  reset_stage
+  pointer_check audio-scroll "Scroll down on the volume: it turns down" "$x" "$y" scroll-down "change:wpctl get-volume @DEFAULT_AUDIO_SINK@"
+  restore_settings
+
+  reset_stage
+  read -r x y <<<"$(bar_widget omarchy.agents)"
+  pointer_check agents-right "Right-click the agents icon: launch an agent" "$x" "$y" right surface
+
+  # The tray opens as the pointer reaches its chevron, and the chevron goes
+  # with it: the right-click the manual describes lands where it ends up.
+  if wanted "pointer-tray"; then
+    reset_stage
+    read -r x y <<<"$(bar_widget omarchy.tray)"
+    before=$(vm 'omarchy-shell shell debugBarGeometry' | jq -r '[.[] | select(.id == "omarchy.tray")][0].x')
+    "$DEV_VM" move "$x" "$y"
+    sleep 1.2
+    after=$(vm 'omarchy-shell shell debugBarGeometry' | jq -r '[.[] | select(.id == "omarchy.tray")][0].x')
+    if [[ $before == "$after" ]]; then
+      record ok "The tray's chevron stays under the pointer as the tray opens"
+    else
+      record todo "The tray's chevron stays under the pointer as the tray opens" "it moves from x=$before to x=$after and a tray icon takes its place (upstream)"
+    fi
+    pointer_check tray-right "Right-click the tray's chevron: the tray icon manager" "$(( after + 13 ))" "$y" right "text:Tray icons"
+  fi
+
+  reset_stage
+  read -r x y <<<"$(bar_widget omarchy.workspaces)"
+  # Up, to the workspace before: workspace 9, the audit's, is the last there is.
+  pointer_check workspaces-scroll "Scroll up on the workspaces: the workspace before" "$x" "$y" scroll-up "change:hyprctl activeworkspace -j | jq .id"
+  focus_workspace 9
+
+  # The dock and the app grid, as manual/04-navigation.md has them.
+  reset_stage
+  read -r x y <<<"$(dock_slot folio)"
+  pointer_check dock-app-right "Right-click an app in the dock: keep, remove or quit it" "$x" "$y" right "text:Keep in Dock|Remove from Dock|Quit"
+  menu_leaves dock-app-menu-escape "Escape closes the dock's app menu" "Keep in Dock|Remove from Dock" esc "the dock takes no keyboard, so its menus cannot hear Escape (upstream)"
+  reset_stage
+  read -r x y <<<"$(dock_slot folio)"
+  "$DEV_VM" click "$x" "$y" right
+  sleep 1
+  menu_leaves dock-app-menu-outside "A click away closes the dock's app menu" "Keep in Dock|Remove from Dock" outside
+  reset_stage
+  read -r x y <<<"$(dock_slot foot)"
+  pointer_check dock-app-middle "Middle-click an app in the dock: a new window" "$x" "$y" middle window
+  reset_stage
+  read -r x y <<<"$(dock_slot apps)"
+  pointer_check dock-apps-right "Right-click the apps button: position, layout, visibility" "$x" "$y" right "text:Position|Visibility"
+  menu_leaves dock-apps-menu-escape "Escape closes the apps button's menu" "Position|Visibility" esc "the dock takes no keyboard, so its menus cannot hear Escape (upstream)"
+
+  if wanted "pointer-grid"; then
+    reset_stage
+    "$DEV_VM" key meta_l-alt-spc
+    sleep 1.5
+    read -r x y <<<"$(ocr_find Calculator)"
+    # The app's icon sits above its name.
+    [[ -z $y ]] || y=$(( y - 40 ))
+    pointer_check grid-right "Right-click an app in the app grid: a menu that offers to uninstall it" "$x" "$y" right "text:Uninstall"
+    # Escape leaves the menu; nothing is uninstalled.
+    "$DEV_VM" key esc
+    sleep 0.8
+    if vm 'test -f /usr/share/applications/omacalc.desktop || test -f ~/.local/share/applications/omacalc.desktop'; then
+      record ok "Escape leaves the app grid's menu, and the app stays installed"
+    else
+      record "not ok" "Escape leaves the app grid's menu, and the app stays installed" "the app is gone"
+    fi
+  fi
+
+  # Notifications, as manual/10-notices.md has them.
+  local button
+  for button in right middle; do
+    reset_stage
+    vm 'omarchy-shell notifications dismissAll' >/dev/null 2>&1 || true
+    vm "omarchy-notification-send 'UI audit' 'Click me with the $button button.'" >/dev/null
+    wait_until 6 count_is 1 || true
+    sleep 1
+    read -r x y <<<"$(ocr_find audit)"
+    pointer_check "notification-$button" "${button^}-click a notification: it goes away" "$x" "$y" "$button" "change:omarchy-shell notifications count"
+  done
+
+  # The desktop: a right double-click on the background opens the theme
+  # picker; an app icon's right-click offers to open it or take it off.
+  reset_stage
+  if wanted "pointer-background"; then
+    before=$(layers)
+    "$DEV_VM" click 1400 700 right double
+    if wait_until 6 has_new_layer "$before"; then
+      record ok "Right double-click the desktop background: the theme picker"
+    else
+      record "not ok" "Right double-click the desktop background: the theme picker" "nothing opened"
+    fi
+    shot pointer-background
+    row "Right double-click the desktop background: the theme picker" "see results" pointer-background.png
+  fi
+
+  reset_stage
+  read -r x y <<<"$(desktop_icon folio)"
+  pointer_check desktop-icon-right "Right-click an app icon on the desktop: open it or take it off" "$x" "$y" right "text:Remove from Desktop"
+  menu_leaves desktop-icon-menu-escape "Escape closes a desktop icon's menu" "Remove from Desktop" esc
+  if [[ -n $x ]]; then
+    "$DEV_VM" click "$x" "$y" right
+    sleep 1
+    menu_leaves desktop-icon-menu-outside "A click away closes a desktop icon's menu" "Remove from Desktop" outside
+  fi
+  if wanted "pointer-desktop-icon-remove" && [[ -n $x ]]; then
+    reset_stage
+    "$DEV_VM" click "$x" "$y" right
+    sleep 1
+    read -r x y <<<"$(ocr_find Remove)"
+    pointer_check desktop-icon-remove "Remove from Desktop takes the icon off" "$x" "$y" left "change:omarchy-desktop icons | tr '\n' ' '"
+  fi
+
+  restore_settings
+}
+
+set_theme() {
+  vm "omarchy-theme-set '$1'" >/dev/null 2>&1
+  sleep 4
+}
+
+start_workspace=$(vm "hyprctl activeworkspace -j | jq .id")
+screen_height=$(vm "hyprctl monitors -j | jq '.[0].height / .[0].scale | floor'")
+bar_bottom=$(vm "hyprctl layers -j | jq '[.. | objects | select(.namespace? == \"omarchy-bar\") | .y + .h] | max // 0'")
+start_theme=$(vm 'omarchy-theme-current')
+if [[ -z $themes ]]; then
+  themes="$start_theme,Catppuccin Latte"
+fi
+
+{
+  printf '# UI audit\n\n'
+  printf 'Run %s against the worktree at `%s` (%s).\n' "$(date '+%Y-%m-%d %H:%M')" "$ROOT" "$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null) on $(git -C "$ROOT" branch --show-current 2>/dev/null)"
+  printf 'Checks are in `results.tap`; what to look for in each screenshot is in `docs/dev-vm.md`.\n'
+} >"$report"
+
+focus_workspace 9
+vm 'omarchy-shell notifications dismissAll' >/dev/null 2>&1 || true
+
+# Every app with a launcher, as the VM has them installed, except: duplicate
+# launchers for the terminal, admin and developer tools, LibreOffice's other
+# modules (Writer stands for them), and web apps other than YouTube, which are
+# all the same Chromium window.
+SKIP_APPS='^(foot|footclient|foot-server|limine-snapper-restore|cups|system-config-printer|fcitx5-configtool|cmake-gui|lstopo|qv4l2|qvidcap|uuctl|libreoffice-(base|calc|draw|impress|math|startcenter)|Basecamp|HEY|Discord|WhatsApp|X|Zoom|Google .*|Game Vibes)$'
+mapfile -t apps < <(vm 'for f in /usr/share/applications/*.desktop ~/.local/share/applications/*.desktop; do grep -qiE "^NoDisplay=true" "$f" || basename "$f" .desktop; done' | sort -u | grep -vE "$SKIP_APPS")
+
+section "Windows"
+for app in "${apps[@]}"; do
+  audit_app "$app" tiled
+  audit_app "$app" floating
+done
+
+audit_pointer
+
+IFS=, read -r -a theme_list <<<"$themes"
+# Switching themes is slow and visible, so it is skipped when --only names no
+# shell surface.
+[[ -z $only || $only == *surface* ]] || theme_list=()
+for theme in "${theme_list[@]}"; do
+  if [[ $theme != "$(vm 'omarchy-theme-current')" ]]; then
+    set_theme "$theme"
+  fi
+  theme_label=" ($theme)"
+  theme_suffix="-$(tr 'A-Z ' 'a-z-' <<<"$theme")"
+  audit_surfaces
+done
+
+if [[ $(vm 'omarchy-theme-current') != "$start_theme" ]]; then
+  set_theme "$start_theme"
+fi
+focus_workspace "$start_workspace"
+
+printf '1..%d\n' "$count" >>"$results"
+{
+  printf '\n## Result\n\n%d checks, %d failed. ' "$count" "$failures"
+  printf 'The screenshots still need a look: clipped or overlapping text, missing glyphs, colors that do not follow the theme, controls without a visible way to use them with the pointer.\n'
+} >>"$report"
+echo
+echo "$count checks, $failures failed. Report: $report"
+(( failures == 0 ))

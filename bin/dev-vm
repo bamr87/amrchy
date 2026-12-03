@@ -35,6 +35,7 @@ Usage: bin/dev-vm <command>
   scroll <x> <y> <up|down> [steps]
                      Turn the mouse wheel over a point of the screen
   key <keys>...      Press keys, QEMU's way: meta_l-spc, esc, ret, ctrl-alt-delete
+  audit [args...]    Look the desktop over systematically (test/ui-audit)
   status             Say whether the VM is running, and how to reach it
   down               Shut the VM down; its disk keeps every change
 
@@ -456,6 +457,7 @@ case "$command" in
   move) cmd_move "$@" ;;
   scroll) cmd_scroll "$@" ;;
   key) cmd_key "$@" ;;
+  audit) exec "$ROOT/test/ui-audit" "$@" ;;
   -h | --help | help | "") usage ;;
   *)
     usage >&2

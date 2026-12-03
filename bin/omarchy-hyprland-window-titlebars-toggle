@@ -1,0 +1,5 @@
+#!/bin/bash
+
+# omarchy:summary=Toggles titlebars between every window and floating windows only.
+
+omarchy-hyprland-toggle titlebars-floating-only
