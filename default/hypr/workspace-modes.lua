@@ -573,8 +573,7 @@ local function titlebars()
     {
       icon = "◫",
       shape = "tile",
-      action = floating_only and "omarchy-hyprland-window-tile %WINDOW%"
-        or "hyprctl dispatch 'hl.dsp.window.float({ action = \"toggle\", " .. window .. " })'",
+      action = floating_only and "omarchy-hyprland-window-tile %WINDOW%" or "omarchy-hyprland-window-float-toggle %WINDOW%",
     },
     { icon = "□", shape = "maximize", action = "hyprctl dispatch 'hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"toggle\", " .. window .. " })'" },
     -- Minimized windows wait in the dock, which brings them back.
@@ -589,6 +588,31 @@ local function titlebars()
       action = button.action,
     })
   end
+end
+
+-- amrchy: Super + T and the titlebar's tile button float a tiled window into
+-- the place a floating workspace would give it: where it was tiled, drawn in
+-- and lowered for its titlebar, or a comfortable size in the middle when it
+-- had nearly the whole screen. Hyprland on its own floats it at the monitor's
+-- full size, centred under the top bar, which leaves its titlebar above the
+-- screen, out of the pointer's reach. Tiling a floating window is as before.
+function o.toggle_floating(target)
+  local window = target and hl.get_window(target) or hl.get_active_window()
+  if not window then
+    return
+  end
+
+  if window.floating then
+    set_floating(window, false)
+    return
+  end
+
+  -- With a titlebar on every window, a tiled one's titlebar sits above the
+  -- position Hyprland reports for it, and is part of its spot.
+  local bar = (not titlebars_floating_only() and hl.plugin and hl.plugin.hyprbars) and TITLEBAR_HEIGHT or 0
+  local spot = { x = window.at.x, y = window.at.y - bar, width = window.size.x, height = window.size.y + bar }
+  set_floating(window, true)
+  place(window, spot)
 end
 
 -- Runs once every saved mode has loaded. A reload is a fresh start on this side
