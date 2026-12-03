@@ -295,6 +295,8 @@
   "diskSpeedtest.failed": "Disk speed test failed",
   "diskSpeedtest.read": "READ",
   "diskSpeedtest.write": "WRITE",
+  "desktopIcons.open": "Open",
+  "desktopIcons.removeFromDesktop": "Remove from Desktop",
   "dock.backdrop": "Backdrop",
   "dock.backdropOff": "Off",
   "dock.backdropOn": "On",
