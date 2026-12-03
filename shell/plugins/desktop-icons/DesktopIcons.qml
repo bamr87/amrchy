@@ -76,7 +76,19 @@ Item {
     font.pixelSize: Style.font.caption
   }
 
+  // Where each icon is on the first screen, in its window's coordinates, for
+  // test/ui-audit to click, as the bar's debugBarGeometry is for its widgets.
+  ShellIpc {
+    target: "omarchy.desktop-icons"
+
+    function debugGeometry(): string {
+      var windows = iconWindows.instances
+      return JSON.stringify(windows.length > 0 ? windows[0].debugGeometry() : [])
+    }
+  }
+
   Variants {
+    id: iconWindows
     model: root.entries.length > 0 ? Quickshell.screens : []
 
     PanelWindow {
@@ -88,6 +100,17 @@ Item {
       readonly property int columns: DesktopIconsModel.columnsFor(root.entries.length, rows)
       readonly property int iconsWidth: columns * root.cellWidth + Math.max(0, columns - 1) * root.spacing
       readonly property bool menuHere: root.menuEntry !== null && root.menuScreen === panel.screen
+
+      function debugGeometry() {
+        var out = []
+        for (var i = 0; i < icons.count; i++) {
+          var cell = icons.itemAt(i)
+          if (!cell) continue
+          var point = cell.mapToItem(null, 0, 0)
+          out.push({ id: String(cell.modelData.id), x: Math.round(point.x), y: Math.round(point.y), width: Math.round(cell.width), height: Math.round(cell.height) })
+        }
+        return out
+      }
 
       screen: modelData
       anchors { top: true; bottom: true; left: true }
@@ -129,6 +152,7 @@ Item {
         Keys.onEscapePressed: root.closeMenu()
 
         Repeater {
+          id: icons
           model: root.entries
 
           delegate: Item {
