@@ -195,6 +195,8 @@ crush)
 claude)
   resume_supported=true
   command=(claude --permission-mode auto)
+  # amrchy: on a model of this machine, once omarchy agent backend chose one.
+  [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/agents/claude-backend.json ]] && command=(omarchy-agent-backend exec "${command[@]}")
   if [[ -n $session ]]; then
     command+=(--resume "$session")
   elif [[ $continue_last == "true" ]]; then
