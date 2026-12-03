@@ -1,0 +1,36 @@
+name: zer0-kernel
+
+# Builds the hobby kernel under zer0-kernel/, imported from bamr87/zer0-kernel with its history.
+# This is the build job its own CI ran; it runs here only when the kernel or this file changes.
+# The fleet's thin callers it also ran (standard CI, conformance, the prose gate, PR review, the
+# @claude handler and the evolve lane, which was off) were not carried over: a nested
+# .github/workflows/ never runs, and this repository has its own @claude handler.
+
+on:
+  pull_request:
+    paths:
+      - "zer0-kernel/**"
+      - ".github/workflows/zer0-kernel.yml"
+  push:
+    branches: [main]
+    paths:
+      - "zer0-kernel/**"
+      - ".github/workflows/zer0-kernel.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zer0-kernel-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -yq nasm gcc-multilib
+      - run: make -C zer0-kernel
