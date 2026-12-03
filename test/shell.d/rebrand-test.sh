@@ -78,3 +78,36 @@ if python3 "$ROOT/bin/rebrand" --root "$tmp" --check >/dev/null 2>&1; then
   fail "check rejects an unpreserved previous id"
 fi
 pass "check rejects an unpreserved previous id"
+
+# A converted tree still installs only if names upstream owns keep their spelling.
+lint="$tmp/lint"
+mkdir -p "$lint/default" "$lint/install" "$tmp/recipes/foomark-boot" "$tmp/recipes/foomark"
+sed 's/^built_here.*//' "$tmp/default/brand.toml" >"$lint/default/brand.toml"
+printf '\n[packages]\nbuilt_here = ["foomark"]\n' >>"$lint/default/brand.toml"
+printf 'foomark\nfoomark-kept\n' >"$lint/install/base.packages"
+printf 'kept\n' >"$lint/foomark-kept.conf"
+python3 "$ROOT/bin/rebrand" --root "$lint" --apply >/dev/null || fail "built and preserved packages convert"
+[[ -f $lint/foomark-kept.conf ]] || fail "a file named for a preserved name keeps its name"
+grep -qx 'barmark' "$lint/install/base.packages" || fail "a package built from the tree takes the brand"
+pass "preserved names keep their files"
+
+printf 'foomark-extra\n' >>"$lint/install/base.packages"
+printf 'foomark-pkg-add foomark-tool && foomark-launch\n' >"$lint/setup.sh"
+if out=$(python3 "$ROOT/bin/rebrand" --root "$lint" 2>&1); then
+  fail "an unknown upstream package stops the rebrand"
+fi
+[[ $out == *"foomark-extra (install/base.packages)"* && $out == *"foomark-tool (setup.sh)"* && $out != *"foomark-launch"* ]] ||
+  fail "the rebrand names each package it would break" "$out"
+pass "packages the tree does not build stop the rebrand"
+
+rm "$lint/setup.sh"
+sed -i '/foomark-extra/d' "$lint/install/base.packages"
+printf 'pkgname=foomark-boot\npackage() { install -D x "$pkgdir/usr/lib/foomark/hook"; }\n' >"$tmp/recipes/foomark-boot/PKGBUILD"
+printf 'pkgname=foomark\npackage() { install -D x "$pkgdir/usr/share/foomark/bin"; }\n' >"$tmp/recipes/foomark/PKGBUILD"
+printf 'run /usr/lib/foomark/hook from /usr/share/foomark/bin\n' >"$lint/hooks.sh"
+if out=$(python3 "$ROOT/bin/rebrand" --root "$lint" --against "$tmp/recipes" 2>&1); then
+  fail "a path upstream installs stops the rebrand"
+fi
+[[ $out == *"/usr/lib/foomark/hook (hooks.sh)"* && $out != *"/usr/share/foomark"* ]] ||
+  fail "the check names upstream's paths and not the tree's own" "$out"
+pass "names upstream's recipes define stop the rebrand"
