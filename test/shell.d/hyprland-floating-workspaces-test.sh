@@ -723,9 +723,10 @@ assert(bar.col.text == "rgb(ddeeff)", "titlebar text does not follow the theme f
 fi
 pass "titlebars load when a workspace floats and follow the theme"
 
-# Every floating window gets a titlebar, so titlebars are on with no workspace
-# floating, and keyed to a tag every window carries rather than the mode's. A
-# workspace that starts floating with Super + L does not set them up again.
+# Every window gets a titlebar in Amrchy, tiled ones too: with no workspace_tag
+# the plugin draws on all of them, and the tile button toggles floating, as
+# Super + T does. Titlebars are on with no workspace floating, and a workspace
+# that starts floating with Super + L does not set them up again.
 rm -f "$modes_dir"/*.lua
 if ! run_lua '
 window("0x1", 3)
@@ -733,8 +734,33 @@ require("default.hypr.workspace-layouts")
 local s = state()
 assert(s.plugin_loads == 1, "the titlebar plugin was not loaded with nothing floating")
 assert(s.titlebar_config and s.titlebar_config.enabled, "titlebars were not turned on with nothing floating")
+assert(s.titlebar_config.workspace_tag == "", "titlebars are limited to tagged floating windows: " .. tostring(s.titlebar_config.workspace_tag))
+local toggles = false
+for _, button in ipairs(s.buttons) do
+  if button.shape == "tile" then
+    toggles = button.action == "omarchy-hyprland-window-float-toggle %WINDOW%"
+  end
+end
+assert(toggles, "the tile button does not toggle floating")
+local buttons = #s.buttons
+o.workspace_mode({ workspace = "3", mode = "floating" })
+assert(state().plugin_loads == 1 and #state().buttons == buttons, "titlebars were set up again for a floating workspace")
+' TITLEBARS_INSTALLED=1 TITLEBARS_LOADED=1; then
+  fail "every window gets a titlebar"
+fi
+pass "every window gets a titlebar"
+
+# The titlebars-floating-only toggle brings back upstream's titlebars: keyed to
+# a tag every window carries, which the plugin honours on floating windows only.
+titlebars_toggle="$state_home/omarchy/toggles/hypr/titlebars-floating-only.lua"
+mkdir -p "$(dirname "$titlebars_toggle")"
+cp "$ROOT/default/hypr/toggles/titlebars-floating-only.lua" "$titlebars_toggle"
+if ! run_lua '
+window("0x1", 3)
+require("default.hypr.workspace-layouts")
+local s = state()
 local tag = s.titlebar_config.workspace_tag
-assert(tag ~= "omarchy-floating-workspace", "titlebars are limited to floating workspaces")
+assert(tag ~= "" and tag ~= "omarchy-floating-workspace", "titlebars are not keyed to a tag of their own: " .. tostring(tag))
 local tagged = false
 for _, rule in ipairs(s.rules) do
   if rule.match.class == ".*" and rule.tag == "+" .. tag then
@@ -742,13 +768,33 @@ for _, rule in ipairs(s.rules) do
   end
 end
 assert(tagged, "not every window carries the titlebar tag")
-local buttons = #s.buttons
-o.workspace_mode({ workspace = "3", mode = "floating" })
-assert(state().plugin_loads == 1 and #state().buttons == buttons, "titlebars were set up again for a floating workspace")
+for _, button in ipairs(s.buttons) do
+  if button.shape == "tile" then
+    assert(button.action == "omarchy-hyprland-window-tile %WINDOW%", "the tile button does not tile: " .. button.action)
+  end
+end
 ' TITLEBARS_INSTALLED=1 TITLEBARS_LOADED=1; then
-  fail "floating windows get titlebars on any workspace"
+  fail "the floating-only toggle limits titlebars to floating windows"
 fi
-pass "floating windows get titlebars on any workspace"
+rm -f "$titlebars_toggle"
+pass "the floating-only toggle limits titlebars to floating windows"
+
+# Floating a tiled window that had the whole screen gives it a comfortable size
+# in view, as a floating workspace would, rather than the screen's own size,
+# which would put its titlebar above the screen. Toggling again tiles it.
+if ! run_lua '
+local lone = window("0x7", 1)
+require("default.hypr.workspace-layouts")
+hl.get_window = function(selector) return selector == "address:0x7" and lone or nil end
+o.toggle_floating("address:0x7")
+assert(lone.floating, "the window did not float")
+assert(lone.size.x <= 1100 and lone.size.y <= 760, "a window floated from the whole screen kept its size: " .. lone.size.x .. "x" .. lone.size.y)
+o.toggle_floating("address:0x7")
+assert(not lone.floating, "toggling again did not tile the window")
+' TITLEBARS_INSTALLED=1 TITLEBARS_LOADED=1; then
+  fail "a window floated from the whole screen takes a size in view"
+fi
+pass "a window floated from the whole screen takes a size in view"
 
 # A tiled window has no titlebar to float it again from, so the tile button
 # says which key does, the first time only.
