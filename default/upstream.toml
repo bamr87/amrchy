@@ -33,6 +33,8 @@ fork_owned = [
   "install/user/layers.sh",
   "docs/layers.md",
   "test/shell.d/layers-test.sh",
+  "bin/dev-vm",
+  "docs/dev-vm.md",
 ]
 
 # Upstream changes this fork leaves out, as regular expressions prefixed "subject:" or "path:".
