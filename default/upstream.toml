@@ -33,6 +33,8 @@ fork_owned = [
   "install/user/layers.sh",
   "docs/layers.md",
   "test/shell.d/layers-test.sh",
+  "bin/dev-vm",
+  "docs/dev-vm.md",
 ]
 
 # Upstream changes this fork leaves out, as regular expressions prefixed "subject:" or "path:".
@@ -43,6 +45,8 @@ decline = []
 # The gates `bin/upstream-sync check` runs on the merged tree, from the repository root.
 commands = [
   "python3 bin/rebrand",
+  # Nothing upstream's other packages define (names, groups, installed paths) may be rebranded.
+  "python3 bin/rebrand --against https://github.com/omacom/omarchy-pkgs",
   "bash test/shell.d/rebrand-test.sh",
   "bash test/shell.d/upstream-sync-test.sh",
 ]

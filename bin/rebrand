@@ -2,17 +2,24 @@
 """Rewrite this tree to the identity in default/brand.toml.
 
 Dry-run is the default. --apply writes. --check fails if the previous id
-remains outside the preserve rules.
+remains outside the preserve rules. Every mode first fails if a package name it
+would rewrite is neither built from this tree ([packages] built_here) nor
+preserved: upstream publishes it, so renaming it would break installs.
 """
 
 import argparse
+import atexit
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
-SKIP_DIRS = {".git", ".kilo"}
+# .upstream/ records upstream's own commit subjects; it stays as written.
+SKIP_DIRS = {".git", ".kilo", ".upstream"}
 TEXT_SKIP_SUFFIXES = {
     ".png", ".webp", ".jpg", ".jpeg", ".gif", ".ico", ".pdf",
     ".ttf", ".otf", ".woff", ".woff2", ".gz", ".zip", ".xz", ".zst",
@@ -42,7 +49,8 @@ def load_config(path):
         compiled.append(re.compile(pattern, re.IGNORECASE))
     substitute = data.get("substitute") or {}
     pairs = sorted(substitute.items(), key=lambda item: len(item[0]), reverse=True)
-    return identity, previous, compiled, pairs
+    built_here = set((data.get("packages") or {}).get("built_here") or [])
+    return identity, previous, compiled, pairs, built_here
 
 
 def variants(previous, identity):
@@ -128,7 +136,7 @@ def walk_files(root, config_rel):
             yield path, rel
 
 
-def rename_map(root, config_rel, pairs):
+def rename_map(root, config_rel, pairs, patterns):
     mapping = {}
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = Path(dirpath).relative_to(root)
@@ -140,7 +148,7 @@ def rename_map(root, config_rel, pairs):
             source = rel_dir / name
             if should_skip(source, config_rel):
                 continue
-            target_name = apply_pairs(name, pairs)
+            target_name, _kept = rewrite(name, [], patterns, pairs)
             if target_name != name:
                 mapping[source] = source.with_name(target_name)
     return mapping
@@ -164,6 +172,135 @@ def plan_destinations(mapping):
             raise SystemExit(f"rename collision: {source} and {seen_dest[dest]} -> {dest}")
         seen_dest[dest] = source
     return destinations
+
+
+PACKAGE_NAME = re.compile(r"^[a-z0-9][a-z0-9@._+-]*$")
+
+
+def package_names(rel, text, previous):
+    """Package names this file installs, removes or checks for."""
+    names = []
+    if len(rel.parts) == 2 and rel.parts[0] == "install" and rel.suffix == ".packages":
+        for line in text.splitlines():
+            words = line.split("#", 1)[0].split()
+            names.extend(words[:1])
+    helper = re.compile(rf"(?<![\w-]){re.escape(previous['id'])}-pkg-(?:aur-)?(?:add|drop|present|missing)(?![\w-])([^;&|#)\"'`<>\n]*)")
+    for match in helper.finditer(text):
+        names.extend(match.group(1).split())
+    return [name for name in names if PACKAGE_NAME.match(name)]
+
+
+def foreign_packages(root, config_rel, previous, patterns, pairs, built_here):
+    """Package names the rebrand would rewrite that this tree does not build."""
+    found = {}
+    token = previous["id"].lower()
+    for path, rel in walk_files(root, config_rel):
+        data = path.read_bytes()
+        if is_binary(path, data):
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        for name in package_names(rel, text, previous):
+            if token not in name.lower() or name in built_here or (root / "bin" / name).exists():
+                continue
+            if rewrite(name, [], patterns, pairs)[0] != name:
+                found.setdefault(name, rel)
+    return found
+
+
+RECIPE_FIELDS = re.compile(r"^\s*(?:pkgname|pkgbase|groups|provides|conflicts|replaces)=(\([^)]*\)|\S+)", re.M)
+INSTALLED_PATH = re.compile(r"(?:pkgdir[}\"']*|\bpkgdir\b[^/\s]*)(/(?:usr|etc)/[A-Za-z0-9_.@+/-]+)")
+
+
+def installed_prefixes(path, token):
+    """Each literal prefix of an installed path, from its first component named with token."""
+    parts = path.split("/")
+    prefixes = []
+    for index, part in enumerate(parts):
+        if "$" in part:
+            break
+        if prefixes or token in part.lower():
+            prefixes.append("/".join(parts[: index + 1]) + ("/" if index + 1 < len(parts) else ""))
+    return prefixes
+
+
+def upstream_defined(recipes, previous, built_here):
+    """Names upstream's other packages define: package names and groups, the
+    paths they install, and the files their recipes ship. Paths the packages
+    built from this tree also install are shared, so they are left out."""
+    token = previous["id"].lower()
+    defined = set()
+    own_paths = set()
+    for recipe in sorted(Path(recipes).iterdir()):
+        if recipe.is_dir() and recipe.name in built_here:
+            for path in recipe.rglob("*"):
+                try:
+                    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+                except (UnicodeDecodeError, OSError):
+                    continue
+                for match in INSTALLED_PATH.finditer(text):
+                    own_paths.update(installed_prefixes(match.group(1), token))
+    for recipe in sorted(Path(recipes).iterdir()):
+        if not recipe.is_dir() or recipe.name in built_here:
+            continue
+        for path in recipe.rglob("*"):
+            if not path.is_file():
+                continue
+            if token in path.name.lower() and path.name != "PKGBUILD":
+                defined.add(path.name)
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            if path.name == "PKGBUILD":
+                for field in RECIPE_FIELDS.finditer(text):
+                    for word in re.split(r"[\s()'\"]+", field.group(1)):
+                        word = re.split(r"[<>=]", word, maxsplit=1)[0]
+                        if token in word.lower() and "$" not in word and word not in built_here:
+                            defined.add(word)
+            for match in INSTALLED_PATH.finditer(text):
+                defined.update(installed_prefixes(match.group(1), token))
+    return defined - own_paths
+
+
+def recipe_dir(source):
+    """A local recipes directory; a git URL is cloned shallowly first."""
+    if re.match(r"(?:https?|git|ssh)://", source):
+        scratch = tempfile.mkdtemp(prefix="rebrand-recipes-")
+        atexit.register(shutil.rmtree, scratch, ignore_errors=True)
+        clone = Path(scratch) / "recipes"
+        subprocess.run(["git", "clone", "--quiet", "--depth", "1", source, str(clone)], check=True)
+        source = clone
+    source = Path(source)
+    return source / "pkgbuilds" if (source / "pkgbuilds").is_dir() else source
+
+
+def renamed_upstream(root, config_rel, defined, substitutions, patterns, pairs):
+    """Upstream-defined names that the rebrand would rewrite in this tree."""
+    if not defined:
+        return {}
+    alternation = "|".join(re.escape(name) + ("" if name.endswith("/") else r"(?![\w-])")
+                           for name in sorted(defined, key=len, reverse=True))
+    finder = re.compile(rf"(?<![\w])(?:{alternation})")
+    found = {}
+    for path, rel in walk_files(root, config_rel):
+        data = path.read_bytes()
+        if is_binary(path, data):
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        before = finder.findall(text)
+        if not before:
+            continue
+        after = finder.findall(rewrite(text, substitutions, patterns, pairs)[0])
+        for name in set(before):
+            if after.count(name) < before.count(name):
+                found.setdefault(name, rel)
+    return found
 
 
 def remaining_hits(text, previous):
@@ -208,21 +345,43 @@ def main():
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--against", metavar="RECIPES",
+                        help="upstream's package recipes, a checkout or its git URL: fail if the rebrand "
+                             "would rewrite a name one of them defines")
     args = parser.parse_args()
 
     root = (args.root or repo_root(Path.cwd())).resolve()
     config = (args.config or root / "default" / "brand.toml").resolve()
     if not config.is_file():
         raise SystemExit(f"missing brand config: {config}")
-    identity, previous, patterns, substitutions = load_config(config)
+    identity, previous, patterns, substitutions, built_here = load_config(config)
     pairs = variants(previous, identity)
     config_rel = config.relative_to(root) if config.is_relative_to(root) else None
+
+    foreign = foreign_packages(root, config_rel, previous, patterns, pairs, built_here)
+    if foreign:
+        print(f"packages named with {previous['id']} that this tree does not build: {len(foreign)}", file=sys.stderr)
+        for name in sorted(foreign):
+            print(f"{name} ({foreign[name]})", file=sys.stderr)
+        print("preserve each in default/brand.toml, or list it in [packages] built_here", file=sys.stderr)
+        raise SystemExit(1)
+
+    if args.against:
+        defined = upstream_defined(recipe_dir(args.against), previous, built_here)
+        renamed = renamed_upstream(root, config_rel, defined, substitutions, patterns, pairs)
+        if renamed:
+            print(f"names upstream's packages define that the rebrand would rewrite: {len(renamed)}", file=sys.stderr)
+            for name in sorted(renamed):
+                print(f"{name} ({renamed[name]})", file=sys.stderr)
+            print("preserve each in default/brand.toml", file=sys.stderr)
+            raise SystemExit(1)
+        print(f"upstream-defined names checked: {len(defined)}")
 
     content_changes = 0
     preserved = 0
     binary_named = []
     stray = []
-    renames = rename_map(root, config_rel, pairs)
+    renames = rename_map(root, config_rel, pairs, patterns)
     destinations = plan_destinations(renames)
 
     for path, rel in walk_files(root, config_rel):
