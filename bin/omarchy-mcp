@@ -1,0 +1,959 @@
+#!/usr/bin/python3
+# omarchy:summary=Serve this desktop to AI agents as MCP tools over stdio
+# omarchy:hidden=true
+
+# A Model Context Protocol server. An agent harness (Claude Code, Codex, Claude
+# Desktop) starts it and speaks JSON-RPC on its standard input and output, one
+# message per line. It hands the agent this machine as tools: the state it is
+# in, every Omarchy command with its help, the journal, Hyprland, the shell,
+# the screen, and notifications. Tools that only look are marked read-only, so
+# a harness can allow them outright; tools that change something are left for
+# the harness to ask about, and every call of theirs is appended to an audit
+# log the user can read with `omarchy agent mcp log`. Nothing here is a shell:
+# a command runs as an argument list, never through one.
+#
+# `omarchy agent mcp add` registers it with the agents; docs/agent-mcp.md is
+# the reference.
+
+import base64
+import datetime
+import difflib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+sys.dont_write_bytecode = True
+
+SERVER_NAME = "omarchy"
+# Newest first. A client asking for one of these gets it; any other gets the
+# newest, and decides for itself whether it can speak that.
+PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+# What one answer may carry, in characters. A harness counts tool output
+# against the model's context, so a long log keeps its start and its end.
+OUTPUT_LIMIT = 40000
+AUDIT_LIMIT_BYTES = 1024 * 1024
+SCREENSHOTS_KEPT = 20
+# The long edge vision models read best at, so a preview isn't scaled twice.
+PREVIEW_EDGE = 1568
+PREVIEW_MAX_BYTES = 1536 * 1024
+
+OMARCHY_PATH = os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")
+
+INSTRUCTIONS = """\
+These tools are the Omarchy desktop you are running on: Arch Linux, the Hyprland compositor, and the Omarchy shell (bar, menus, notifications).
+
+- Start with `status` for the machine's state: version, theme, session, memory, disks, battery, failed services.
+- Omarchy is driven by `omarchy` commands. Find one with `commands`, read its usage with `command_help`, and run it with `run`. Prefer a command over editing files: commands keep the desktop consistent.
+- `journal` reads system and user logs; `diagnostics` prints the report a bug report wants.
+- `hyprland` reads windows, workspaces, monitors and binds; `hyprland_dispatch` acts on them, in Hyprland's Lua (`hl.dsp.focus({ workspace = "2" })`).
+- A command that needs the user's password opens in a terminal on their screen with `run` and `in_terminal: true`.
+- Use `notify` to tell the user something they should see when they may not be watching.
+- Never edit files under the Omarchy install ($OMARCHY_PATH); updates replace them. The user's configuration is in ~/.config.
+"""
+
+write_lock = threading.Lock()
+running_lock = threading.Lock()
+# Request id -> the processes a call has running, so a cancellation can stop them.
+running = {}
+cancelled = set()
+client_name = "unknown"
+
+
+class ToolError(Exception):
+  """A call that could not do what it was asked: answered as a tool error,
+  which the model reads, rather than a protocol error, which it does not."""
+
+
+# -- Plumbing -----------------------------------------------------------------
+
+
+def send(message):
+  line = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+  with write_lock:
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def state_dir():
+  base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+  return os.path.join(base, "omarchy", "mcp")
+
+
+def cache_dir():
+  base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+  return os.path.join(base, "omarchy", "mcp")
+
+
+def session_env():
+  """The environment commands run in, with the desktop session found when the
+  harness started without one (over SSH, or from a systemd unit): hyprctl
+  needs Hyprland's instance and the shell IPC the Wayland display."""
+  env = dict(os.environ)
+  runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+  if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+    instances = []
+    hypr = os.path.join(runtime, "hypr")
+    try:
+      for name in os.listdir(hypr):
+        socket = os.path.join(hypr, name, ".socket.sock")
+        if os.path.exists(socket):
+          instances.append((os.path.getmtime(socket), name))
+    except OSError:
+      pass
+    if instances:
+      env["HYPRLAND_INSTANCE_SIGNATURE"] = max(instances)[1]
+  display = env.get("WAYLAND_DISPLAY", "")
+  if not display or not os.path.exists(display if display.startswith("/") else os.path.join(runtime, display)):
+    sockets = []
+    try:
+      for name in os.listdir(runtime):
+        if re.fullmatch(r"wayland-\d+", name):
+          sockets.append((os.path.getmtime(os.path.join(runtime, name)), name))
+    except OSError:
+      pass
+    if sockets:
+      env["WAYLAND_DISPLAY"] = max(sockets)[1]
+  return env
+
+
+def clip(text, limit=OUTPUT_LIMIT):
+  """Text no longer than limit, keeping its start and, mostly, its end: a
+  failure is usually explained at the bottom of a log."""
+  if len(text) <= limit:
+    return text
+  head = limit // 4
+  tail = limit - head
+  cut = len(text) - head - tail
+  return f"{text[:head]}\n… [{cut} characters cut] …\n{text[-tail:]}"
+
+
+def execute(argv, timeout=15, request_id=None, merge=True):
+  """Runs argv without a shell or a terminal, in a process group of its own
+  that a timeout or a cancellation stops whole. Answers (exit code or None
+  when it was stopped, output). An Omarchy command is the one in
+  $OMARCHY_PATH, the tree this session runs."""
+  if argv[0].startswith("omarchy-"):
+    argv = [binary_path(argv[0]), *argv[1:]]
+  try:
+    process = subprocess.Popen(
+      argv,
+      stdin=subprocess.DEVNULL,
+      stdout=subprocess.PIPE,
+      stderr=subprocess.STDOUT if merge else subprocess.DEVNULL,
+      env=session_env(),
+      start_new_session=True,
+    )
+  except FileNotFoundError:
+    raise ToolError(f"{argv[0]} is not installed on this machine")
+  except PermissionError:
+    raise ToolError(f"{argv[0]} is not executable")
+  if request_id is not None:
+    with running_lock:
+      running.setdefault(request_id, []).append(process)
+  try:
+    output, _ = process.communicate(timeout=timeout)
+    code = process.returncode
+  except subprocess.TimeoutExpired:
+    stop(process)
+    output, _ = process.communicate()
+    code = None
+  finally:
+    if request_id is not None:
+      with running_lock:
+        procs = running.get(request_id, [])
+        if process in procs:
+          procs.remove(process)
+        if not procs:
+          running.pop(request_id, None)
+  if request_id is not None and request_id in cancelled:
+    code = None
+  return code, output.decode("utf-8", "replace")
+
+
+def stop(process):
+  for sig in (signal.SIGTERM, signal.SIGKILL):
+    try:
+      os.killpg(process.pid, sig)
+    except ProcessLookupError:
+      return
+    try:
+      process.wait(timeout=2)
+      return
+    except subprocess.TimeoutExpired:
+      continue
+
+
+def text_of(argv, timeout=5):
+  """A command's trimmed output, or None when it failed or is missing."""
+  try:
+    code, output = execute(argv, timeout=timeout, merge=False)
+  except ToolError:
+    return None
+  return output.strip() if code == 0 else None
+
+
+def json_of(argv, timeout=5):
+  out = text_of(argv, timeout)
+  if out is None:
+    return None
+  try:
+    return json.loads(out)
+  except ValueError:
+    return None
+
+
+def audit(tool, arguments, result, started):
+  entry = {
+    "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    "client": client_name,
+    "tool": tool,
+    "arguments": arguments,
+    "result": result,
+    "ms": int((time.monotonic() - started) * 1000),
+  }
+  directory = state_dir()
+  path = os.path.join(directory, "audit.jsonl")
+  try:
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    if os.path.exists(path) and os.path.getsize(path) > AUDIT_LIMIT_BYTES:
+      os.replace(path, path + ".1")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as log:
+      log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+  except OSError as error:
+    print(f"omarchy-mcp: can't write the audit log: {error}", file=sys.stderr)
+
+
+# -- Arguments ----------------------------------------------------------------
+
+
+def arg_string(args, name, pattern=None, required=False, default=None, limit=200):
+  value = args.get(name, default)
+  if value is None:
+    if required:
+      raise ToolError(f"{name} is required")
+    return None
+  if not isinstance(value, str):
+    raise ToolError(f"{name} must be a string")
+  if len(value) > limit or "\n" in value or "\0" in value:
+    raise ToolError(f"{name} must be one line of at most {limit} characters")
+  if pattern and not re.fullmatch(pattern, value):
+    raise ToolError(f"{name} {value!r} is not valid here")
+  return value
+
+
+def arg_int(args, name, default, low, high):
+  value = args.get(name, default)
+  if isinstance(value, bool) or not isinstance(value, int):
+    raise ToolError(f"{name} must be a whole number")
+  if not low <= value <= high:
+    raise ToolError(f"{name} must be between {low} and {high}")
+  return value
+
+
+def arg_bool(args, name, default=False):
+  value = args.get(name, default)
+  if not isinstance(value, bool):
+    raise ToolError(f"{name} must be true or false")
+  return value
+
+
+def arg_choice(args, name, choices, default=None):
+  value = args.get(name, default)
+  if value not in choices:
+    raise ToolError(f"{name} must be one of: {', '.join(str(c) for c in choices)}")
+  return value
+
+
+def arg_list(args, name, limit=64):
+  value = args.get(name, [])
+  if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+    raise ToolError(f"{name} must be a list of strings")
+  if len(value) > limit or any("\0" in v or len(v) > 4096 for v in value):
+    raise ToolError(f"{name} holds too much")
+  return value
+
+
+# -- The command catalog ------------------------------------------------------
+
+catalog_lock = threading.Lock()
+catalog_cache = None
+
+
+def router():
+  path = os.path.join(OMARCHY_PATH, "bin", "omarchy")
+  return path if os.access(path, os.X_OK) else "omarchy"
+
+
+def catalog():
+  """Every Omarchy command by each of its routes, from the router's own
+  listing, so this never drifts from what `omarchy` runs."""
+  global catalog_cache
+  with catalog_lock:
+    if catalog_cache is None:
+      code, output = execute([router(), "commands", "--json", "--all"], timeout=60, merge=False)
+      try:
+        commands = json.loads(output)["commands"] if code == 0 else None
+      except (ValueError, KeyError, TypeError):
+        commands = None
+      if not isinstance(commands, list):
+        raise ToolError("the Omarchy command listing is unavailable")
+      by_route = {}
+      for command in commands:
+        for route in command.get("routes") or [command.get("route")]:
+          if isinstance(route, str):
+            by_route[route] = command
+      catalog_cache = by_route
+    return catalog_cache
+
+
+def find_command(route):
+  """The command a route names, given as `omarchy theme set`, `theme set`
+  or its binary `omarchy-theme-set`."""
+  route = " ".join(route.split())
+  commands = catalog()
+  if route.startswith("omarchy-"):
+    for command in commands.values():
+      if command.get("binary") == route:
+        return command
+  key = route if route.startswith("omarchy ") or route == "omarchy" else f"omarchy {route}"
+  if key in commands:
+    return commands[key]
+  near = difflib.get_close_matches(key, commands.keys(), n=5, cutoff=0.6)
+  hint = f" Did you mean: {', '.join(near)}?" if near else " Search for it with the commands tool."
+  raise ToolError(f"There is no Omarchy command {key!r}.{hint}")
+
+
+def binary_path(binary):
+  path = os.path.join(OMARCHY_PATH, "bin", binary)
+  if os.access(path, os.X_OK):
+    return path
+  return shutil.which(binary) or binary
+
+
+def describe(command):
+  entry = {
+    "route": command.get("route"),
+    "summary": command.get("summary", ""),
+    "args": command.get("args", ""),
+  }
+  if command.get("examples"):
+    entry["examples"] = command["examples"]
+  if command.get("requires_sudo"):
+    entry["requires_sudo"] = True
+  if command.get("hidden"):
+    entry["hidden"] = True
+  return entry
+
+
+# -- Tools --------------------------------------------------------------------
+
+
+def tool_status(args, ctx):
+  check_updates = arg_bool(args, "check_updates")
+  status = {}
+
+  def section(name, build):
+    try:
+      value = build()
+    except Exception as error:  # A section that fails says so; the rest stand.
+      value = {"error": str(error)}
+    if value not in (None, {}, []):
+      status[name] = value
+
+  def omarchy():
+    return {
+      "version": text_of(["omarchy-version"]),
+      "channel": text_of(["omarchy-version-channel"]),
+      "branch": text_of(["omarchy-version-branch"]),
+      "path": OMARCHY_PATH,
+      "theme": text_of(["omarchy-theme-current"]),
+      "default_agent": text_of(["omarchy-default-agent"]) or None,
+    }
+
+  def host():
+    with open("/proc/uptime") as f:
+      uptime = float(f.read().split()[0])
+    return {
+      "hostname": os.uname().nodename,
+      "kernel": os.uname().release,
+      "platform": text_of(["omarchy-hw-platform"]),
+      "uptime_hours": round(uptime / 3600, 1),
+      "load": [round(x, 2) for x in os.getloadavg()],
+      "power_profile": text_of(["powerprofilesctl", "get"]),
+    }
+
+  def memory():
+    info = {}
+    with open("/proc/meminfo") as f:
+      for line in f:
+        key, _, rest = line.partition(":")
+        info[key] = int(rest.split()[0]) / 1048576
+    return {
+      "total_gib": round(info.get("MemTotal", 0), 1),
+      "available_gib": round(info.get("MemAvailable", 0), 1),
+      "swap_total_gib": round(info.get("SwapTotal", 0), 1),
+      "swap_free_gib": round(info.get("SwapFree", 0), 1),
+    }
+
+  def disks():
+    seen, result = set(), []
+    for mount in ("/", os.path.expanduser("~")):
+      st = os.statvfs(mount)
+      if (st.f_fsid, st.f_blocks) in seen:
+        continue
+      seen.add((st.f_fsid, st.f_blocks))
+      size = st.f_blocks * st.f_frsize
+      free = st.f_bavail * st.f_frsize
+      result.append({
+        "mount": mount,
+        "size_gib": round(size / 2**30, 1),
+        "free_gib": round(free / 2**30, 1),
+        "used_percent": round(100 * (size - free) / size) if size else 0,
+      })
+    return result
+
+  def batteries():
+    result = []
+    base = "/sys/class/power_supply"
+    for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+      def read(field):
+        try:
+          with open(os.path.join(base, name, field)) as f:
+            return f.read().strip()
+        except OSError:
+          return None
+      if read("type") == "Battery" and read("capacity") is not None:
+        result.append({"name": name, "percent": int(read("capacity")), "status": read("status")})
+    return result
+
+  def failed_units():
+    result = {}
+    for scope in ("system", "user"):
+      argv = ["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--output=json"]
+      if scope == "user":
+        argv.insert(1, "--user")
+      units = json_of(argv)
+      if units is not None:
+        result[scope] = [{"unit": u.get("unit"), "description": u.get("description")} for u in units]
+    return result
+
+  def session():
+    env = session_env()
+    result = {"wayland_display": env.get("WAYLAND_DISPLAY"), "hyprland": bool(env.get("HYPRLAND_INSTANCE_SIGNATURE"))}
+    monitors = json_of(["hyprctl", "-j", "monitors"])
+    if isinstance(monitors, list):
+      result["monitors"] = [
+        {
+          "name": m.get("name"),
+          "description": m.get("description"),
+          "mode": f"{m.get('width')}x{m.get('height')}@{round(m.get('refreshRate') or 0)}",
+          "scale": m.get("scale"),
+          "focused": m.get("focused"),
+          "workspace": (m.get("activeWorkspace") or {}).get("name"),
+        }
+        for m in monitors
+      ]
+    window = json_of(["hyprctl", "-j", "activewindow"])
+    if isinstance(window, dict) and window.get("class"):
+      result["active_window"] = {"class": window.get("class"), "title": window.get("title")}
+    result["shell_running"] = text_of(["omarchy-shell", "shell", "ping"], timeout=3) is not None
+    return result
+
+  def updates():
+    code, output = execute(["omarchy-update-available"], timeout=60)
+    return {"available": code == 0, "detail": output.strip()[-2000:]}
+
+  section("omarchy", omarchy)
+  section("host", host)
+  section("memory", memory)
+  section("disks", disks)
+  section("batteries", batteries)
+  section("failed_units", failed_units)
+  section("session", session)
+  if check_updates:
+    section("updates", updates)
+  return {"structured": status}
+
+
+def tool_commands(args, ctx):
+  query = (arg_string(args, "query", default="") or "").lower()
+  group = arg_string(args, "group", r"[a-z0-9-]+")
+  include_hidden = arg_bool(args, "include_hidden")
+  limit = arg_int(args, "limit", 60, 1, 500)
+  words = query.split()
+  seen, matches = set(), []
+  for route, command in sorted(catalog().items()):
+    if command.get("binary") in seen:
+      continue
+    if command.get("hidden") and not include_hidden:
+      continue
+    if group and command.get("group") != group:
+      continue
+    haystack = " ".join([route, command.get("summary", ""), command.get("args", "")]).lower()
+    if all(word in haystack for word in words):
+      seen.add(command.get("binary"))
+      matches.append(describe(command))
+  shown = matches[:limit]
+  return {"structured": {"total": len(matches), "shown": len(shown), "commands": shown}}
+
+
+def tool_command_help(args, ctx):
+  command = find_command(arg_string(args, "route", required=True))
+  words = command["route"].split()[1:]
+  code, output = execute([router(), *words, "--help"], timeout=20, request_id=ctx["id"])
+  text = output.strip() or command.get("summary", "")
+  return {"text": clip(f"{command['route']}\n\n{text}")}
+
+
+def tool_run(args, ctx):
+  command = find_command(arg_string(args, "route", required=True))
+  argv = [binary_path(command["binary"]), *arg_list(args, "args")]
+  timeout = arg_int(args, "timeout_seconds", 120, 1, 1800)
+  if arg_bool(args, "in_terminal"):
+    line = shlex.join([command["binary"], *argv[1:]])
+    # The launcher stays in the foreground as long as its terminal is open,
+    # and a pipe it inherited would hold this call until then, so it is
+    # handed off with none, and only a launcher failing at once is reported.
+    try:
+      launcher = subprocess.Popen(
+        [binary_path("omarchy-launch-floating-terminal-with-presentation"), line],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=session_env(), start_new_session=True,
+      )
+      code = launcher.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+      code = 0
+    except OSError as error:
+      raise ToolError(f"Couldn't open a terminal: {error}")
+    if code != 0:
+      raise ToolError(f"Couldn't open a terminal (the launcher failed with {code}). Is a desktop session running?")
+    return {
+      "text": f"Opened `{line}` in a terminal on the user's screen. Its output is not returned here; ask the user how it went, or check the result another way.",
+      "audit": {"in_terminal": True},
+    }
+  code, output = execute(argv, timeout=timeout, request_id=ctx["id"])
+  if code is None:
+    result = {"exit_code": None, "timed_out": ctx["id"] not in cancelled}
+    note = f"Stopped after {timeout} seconds." if result["timed_out"] else "Cancelled."
+    return {"text": clip(f"{note}\n{output}"), "error": True, "audit": result}
+  note = ""
+  if code != 0 and command.get("requires_sudo"):
+    note = "\nThis command needs administrator rights. If it failed asking for a password, run it again with in_terminal: true so the user can type it."
+  return {"text": clip(f"exit code {code}\n{output}") + note, "audit": {"exit_code": code}}
+
+
+def tool_journal(args, ctx):
+  argv = ["journalctl", "--no-pager", "--output=short-iso", f"--lines={arg_int(args, 'lines', 200, 1, 2000)}"]
+  if arg_bool(args, "user"):
+    argv.append("--user")
+  unit = arg_string(args, "unit", r"[A-Za-z0-9][A-Za-z0-9@._:\\-]*")
+  if unit:
+    argv.append(f"--unit={unit}")
+  priority = args.get("priority")
+  if priority is not None:
+    argv.append(f"--priority={arg_choice(args, 'priority', ['emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info', 'debug'])}")
+  for name in ("since", "until"):
+    value = arg_string(args, name, r"[A-Za-z0-9 :+.\-]+", limit=40)
+    if value:
+      argv.append(f"--{name}={value}")
+  grep = arg_string(args, "grep", limit=200)
+  if grep:
+    argv.append(f"--grep={grep}")
+  if "boot" in args:
+    argv.append(f"--boot={arg_int(args, 'boot', 0, -100, 0)}")
+  if arg_bool(args, "kernel"):
+    argv.append("--dmesg")
+  code, output = execute(argv, timeout=30, request_id=ctx["id"])
+  output = output.strip()
+  # A search that matched nothing can end non-zero too; anything else that
+  # does is journalctl refusing what it was asked.
+  if code != 0 and output and output != "-- No entries --":
+    raise ToolError(clip(output if code is not None else "journalctl did not answer in time"))
+  return {"text": clip(output or "No entries.")}
+
+
+def tool_diagnostics(args, ctx):
+  code, output = execute(["omarchy-debug", "--no-sudo", "--print"], timeout=120, request_id=ctx["id"])
+  if code is None:
+    return {"text": "The diagnostics did not finish in time.", "error": True}
+  return {"text": clip(output.strip())}
+
+
+HYPRLAND_QUERIES = ["monitors", "workspaces", "activeworkspace", "activewindow", "clients", "devices", "binds", "layers", "version", "cursorpos", "getoption"]
+
+
+def tool_hyprland(args, ctx):
+  query = arg_choice(args, "query", HYPRLAND_QUERIES)
+  argv = ["hyprctl", "-j", query]
+  if query == "getoption":
+    argv.append(arg_string(args, "option", r"[A-Za-z0-9_:.\-]+", required=True))
+  code, output = execute(argv, timeout=10, request_id=ctx["id"], merge=False)
+  if code != 0:
+    raise ToolError("Hyprland didn't answer. Is a Hyprland session running?")
+  try:
+    return {"structured": json.loads(output)}
+  except ValueError:
+    return {"text": clip(output.strip())}
+
+
+def tool_hyprland_dispatch(args, ctx):
+  # Hyprland's configuration is Lua, and `hyprctl dispatch` takes a
+  # dispatcher written in it: `dispatch X` runs `hl.dispatch(X)`.
+  expression = arg_string(args, "expression", r"hl\.dsp\.[a-z_.]+\(.*\)", required=True, limit=1000)
+  code, output = execute(["hyprctl", "dispatch", expression], timeout=10, request_id=ctx["id"])
+  output = output.strip()
+  failed = code != 0 or (output and output.lower() != "ok")
+  return {"text": output or "ok", "error": failed, "audit": {"exit_code": code, "answer": output[:200]}}
+
+
+def tool_shell_ipc(args, ctx):
+  target = arg_string(args, "target", r"[A-Za-z0-9_.\-]+", required=True)
+  method = arg_string(args, "method", r"[A-Za-z0-9_]+", required=True)
+  code, output = execute(["omarchy-shell", target, method, *arg_list(args, "args", limit=16)], timeout=20, request_id=ctx["id"])
+  return {"text": clip(output.strip() or ("ok" if code == 0 else f"failed with {code}")), "error": code != 0, "audit": {"exit_code": code}}
+
+
+def tool_notify(args, ctx):
+  # A headline starting with a dash would read as an option.
+  headline = arg_string(args, "headline", required=True, limit=120).lstrip("-").strip()
+  body = args.get("body", "")
+  if not isinstance(body, str) or len(body) > 2000:
+    raise ToolError("body must be text of at most 2000 characters")
+  urgency = arg_choice(args, "urgency", ["low", "normal", "critical"], "normal")
+  if not headline:
+    raise ToolError("headline is required")
+  notifier = ["omarchy-notification-send", "--app-name", "omarchy-agent", "-g", "\U000f06a9", "-u", urgency]
+  code, output = execute(notifier + [headline, body.lstrip("-")], timeout=10)
+  if code != 0:
+    raise ToolError(output.strip() or "The notification couldn't be sent")
+  return {"text": "Sent.", "audit": {"exit_code": code}}
+
+
+def tool_screenshot(args, ctx):
+  target = arg_string(args, "target", r"[A-Za-z0-9_.\-]+", default="all")
+  directory = cache_dir()
+  os.makedirs(directory, mode=0o700, exist_ok=True)
+  stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+  path = os.path.join(directory, f"screenshot-{stamp}.png")
+  argv = ["grim"]
+  if target == "active_window":
+    window = json_of(["hyprctl", "-j", "activewindow"])
+    if not isinstance(window, dict) or not window.get("size"):
+      raise ToolError("There is no active window")
+    (x, y), (w, h) = window["at"], window["size"]
+    argv += ["-g", f"{x},{y} {w}x{h}"]
+  elif target == "focused_monitor":
+    monitors = json_of(["hyprctl", "-j", "monitors"]) or []
+    focused = next((m["name"] for m in monitors if m.get("focused")), None)
+    if not focused:
+      raise ToolError("No monitor is focused")
+    argv += ["-o", focused]
+  elif target != "all":
+    argv += ["-o", target]
+  code, output = execute(argv + [path], timeout=20, request_id=ctx["id"])
+  if code != 0:
+    raise ToolError(output.strip() or "The screen couldn't be captured. Is a Wayland session running?")
+  shots = sorted(f for f in os.listdir(directory) if f.startswith("screenshot-"))
+  for old in shots[:-SCREENSHOTS_KEPT]:
+    try:
+      os.remove(os.path.join(directory, old))
+    except OSError:
+      pass
+  content = [{"type": "text", "text": f"Saved the full-size capture to {path}"}]
+  preview = path[:-4] + "-preview.jpg"
+  code, _ = execute(["magick", path, "-resize", f"{PREVIEW_EDGE}x{PREVIEW_EDGE}>", "-quality", "85", preview], timeout=30)
+  if code == 0 and os.path.getsize(preview) <= PREVIEW_MAX_BYTES:
+    with open(preview, "rb") as f:
+      content.append({"type": "image", "data": base64.b64encode(f.read()).decode(), "mimeType": "image/jpeg"})
+    os.remove(preview)
+  return {"content": content, "audit": {"path": path}}
+
+
+def schema(properties=None, required=None):
+  return {"type": "object", "properties": properties or {}, "required": required or [], "additionalProperties": False}
+
+
+READ = {"readOnlyHint": True, "openWorldHint": False}
+
+TOOLS = [
+  {
+    "name": "status",
+    "title": "Desktop status",
+    "description": "The machine at a glance: Omarchy version, channel and theme, host and kernel, memory, disks, batteries, failed systemd units, monitors and the active window. check_updates also asks whether Omarchy updates are waiting, which can take a minute.",
+    "inputSchema": schema({"check_updates": {"type": "boolean", "description": "Also check for Omarchy updates (slow, uses the network)"}}),
+    "annotations": READ,
+    "handler": tool_status,
+  },
+  {
+    "name": "commands",
+    "title": "Find Omarchy commands",
+    "description": "Search Omarchy's commands (themes, toggles, updates, hardware, networking, apps, the bar, and hundreds more). Every word of query must appear in a command's route, summary or arguments. Answers each command's route, summary and arguments; run one with the run tool.",
+    "inputSchema": schema({
+      "query": {"type": "string", "description": "Words to look for, like 'theme' or 'wifi connect'"},
+      "group": {"type": "string", "description": "Only this group, like theme, toggle, update, hw, install"},
+      "include_hidden": {"type": "boolean", "description": "Include internal commands"},
+      "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "At most this many (default 60)"},
+    }),
+    "annotations": READ,
+    "handler": tool_commands,
+  },
+  {
+    "name": "command_help",
+    "title": "Omarchy command help",
+    "description": "The usage of one Omarchy command, without running it.",
+    "inputSchema": schema({"route": {"type": "string", "description": "The command, like 'omarchy theme set'"}}, ["route"]),
+    "annotations": READ,
+    "handler": tool_command_help,
+  },
+  {
+    "name": "journal",
+    "title": "Read the journal",
+    "description": "Read system or user logs from journald: a unit's, the kernel's, or everything at a priority, newest last.",
+    "inputSchema": schema({
+      "unit": {"type": "string", "description": "A systemd unit, like NetworkManager.service"},
+      "user": {"type": "boolean", "description": "Read the user's journal (user services) instead of the system's"},
+      "priority": {"type": "string", "enum": ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"], "description": "This priority and more urgent"},
+      "since": {"type": "string", "description": "Like '-1h', 'today' or '2026-12-03 10:00'"},
+      "until": {"type": "string"},
+      "grep": {"type": "string", "description": "Only messages matching this pattern"},
+      "boot": {"type": "integer", "maximum": 0, "description": "0 for this boot, -1 for the one before"},
+      "kernel": {"type": "boolean", "description": "Kernel messages only"},
+      "lines": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "At most this many lines (default 200)"},
+    }),
+    "annotations": READ,
+    "handler": tool_journal,
+  },
+  {
+    "name": "diagnostics",
+    "title": "Diagnostics report",
+    "description": "Omarchy's own diagnostics report (omarchy-debug): versions, hardware, drivers, services and recent errors, as a bug report would want it. Takes up to a minute.",
+    "inputSchema": schema(),
+    "annotations": READ,
+    "handler": tool_diagnostics,
+  },
+  {
+    "name": "hyprland",
+    "title": "Query Hyprland",
+    "description": "Read the compositor's state as JSON: monitors, workspaces, the active workspace or window, every window (clients), input devices, key bindings, layers, the version, the cursor position, or one option's value (getoption with option, like 'general:gaps_in').",
+    "inputSchema": schema({
+      "query": {"type": "string", "enum": HYPRLAND_QUERIES},
+      "option": {"type": "string", "description": "For getoption: the option's name"},
+    }, ["query"]),
+    "annotations": READ,
+    "handler": tool_hyprland,
+  },
+  {
+    "name": "notify",
+    "title": "Notify the user",
+    "description": "Show the user a desktop notification, for something they should see when they may not be watching the agent: a long task finished, a question waiting, a problem found.",
+    "inputSchema": schema({
+      "headline": {"type": "string", "description": "A short headline"},
+      "body": {"type": "string", "description": "A sentence or two"},
+      "urgency": {"type": "string", "enum": ["low", "normal", "critical"]},
+    }, ["headline"]),
+    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "handler": tool_notify,
+    "audit": True,
+  },
+  {
+    "name": "screenshot",
+    "title": "Look at the screen",
+    "description": "Capture the screen and see it: every monitor (all), the focused monitor, the active window, or a monitor by name. Answers a preview image and the full-size file's path. The screen may show private things; take one only when seeing it is what the task needs.",
+    "inputSchema": schema({"target": {"type": "string", "description": "all (default), focused_monitor, active_window, or a monitor name like eDP-1"}}),
+    "annotations": READ,
+    "handler": tool_screenshot,
+    "audit": True,
+  },
+  {
+    "name": "run",
+    "title": "Run an Omarchy command",
+    "description": "Run one Omarchy command, found with the commands tool, with its arguments as a list (no shell, so no quoting is needed and none is interpreted). Answers its exit code and output. Commands change the system: themes, settings, installs, updates. One that needs the user's password or a terminal (installers, setup wizards, updates) runs with in_terminal: true, which opens it in a floating terminal on the user's screen and returns at once.",
+    "inputSchema": schema({
+      "route": {"type": "string", "description": "The command, like 'omarchy theme set'"},
+      "args": {"type": "array", "items": {"type": "string"}, "description": "Its arguments, one per item"},
+      "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Stop it after this long (default 120)"},
+      "in_terminal": {"type": "boolean", "description": "Open it in a terminal on the user's screen instead, for a password or interaction"},
+    }, ["route"]),
+    "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+    "handler": tool_run,
+    "audit": True,
+  },
+  {
+    "name": "hyprland_dispatch",
+    "title": "Hyprland dispatch",
+    "description": "Run one Hyprland dispatcher, written in Hyprland's Lua as `hl.dsp.<name>({ ... })`: hl.dsp.focus({ workspace = \"3\" }) or ({ window = \"class:foot\" }), hl.dsp.window.move({ workspace = \"2\" }), hl.dsp.window.float({ action = \"toggle\" }), hl.dsp.window.fullscreen(), hl.dsp.window.close({ window = \"address:0x...\" }), hl.dsp.window.pin(), hl.dsp.workspace.toggle_special(\"name\"). Windows are named as the hyprland tool's clients query lists them.",
+    "inputSchema": schema({
+      "expression": {"type": "string", "description": "The dispatcher, like hl.dsp.focus({ workspace = \"3\" })"},
+    }, ["expression"]),
+    "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    "handler": tool_hyprland_dispatch,
+    "audit": True,
+  },
+  {
+    "name": "shell_ipc",
+    "title": "Omarchy shell IPC",
+    "description": "Call the running Omarchy shell (bar, menus, panels, notifications) over its IPC, as `omarchy-shell <target> <method> [args]`. `target: shell, method: listPlugins` lists what it runs.",
+    "inputSchema": schema({
+      "target": {"type": "string", "description": "Like shell, omarchy.menu, omarchy.agents"},
+      "method": {"type": "string", "description": "Like listPlugins, toggle, open"},
+      "args": {"type": "array", "items": {"type": "string"}},
+    }, ["target", "method"]),
+    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "handler": tool_shell_ipc,
+    "audit": True,
+  },
+]
+
+TOOLS_BY_NAME = {tool["name"]: tool for tool in TOOLS}
+
+
+# -- Protocol -----------------------------------------------------------------
+
+
+def omarchy_version():
+  return text_of(["omarchy-version"]) or "unknown"
+
+
+def handle_initialize(params):
+  global client_name
+  info = params.get("clientInfo") if isinstance(params, dict) else None
+  if isinstance(info, dict) and isinstance(info.get("name"), str):
+    client_name = info["name"][:80]
+  asked = params.get("protocolVersion") if isinstance(params, dict) else None
+  version = asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
+  return {
+    "protocolVersion": version,
+    "capabilities": {"tools": {"listChanged": False}},
+    "serverInfo": {"name": SERVER_NAME, "title": "Omarchy", "version": omarchy_version()},
+    "instructions": INSTRUCTIONS,
+  }
+
+
+def handle_call(params, request_id):
+  if not isinstance(params, dict) or params.get("name") not in TOOLS_BY_NAME:
+    raise LookupError(f"Unknown tool: {params.get('name') if isinstance(params, dict) else params}")
+  tool = TOOLS_BY_NAME[params["name"]]
+  args = params.get("arguments") or {}
+  if not isinstance(args, dict):
+    raise LookupError("arguments must be an object")
+  started = time.monotonic()
+  try:
+    unknown = set(args) - set(tool["inputSchema"]["properties"])
+    if unknown:
+      raise ToolError(f"Unknown argument: {', '.join(sorted(unknown))}")
+    answer = tool["handler"](args, {"id": request_id})
+  except ToolError as error:
+    if tool.get("audit"):
+      audit(tool["name"], args, {"refused": str(error)}, started)
+    return {"content": [{"type": "text", "text": str(error)}], "isError": True}
+  if tool.get("audit"):
+    audit(tool["name"], args, answer.get("audit", {"ok": not answer.get("error")}), started)
+  result = {}
+  if "structured" in answer:
+    structured = answer["structured"]
+    text = clip(json.dumps(structured, indent=1, ensure_ascii=False))
+    result["content"] = [{"type": "text", "text": text}]
+    if isinstance(structured, dict) and len(text) < OUTPUT_LIMIT:
+      result["structuredContent"] = structured
+  elif "content" in answer:
+    result["content"] = answer["content"]
+  else:
+    result["content"] = [{"type": "text", "text": answer.get("text", "")}]
+  if answer.get("error"):
+    result["isError"] = True
+  return result
+
+
+def public_tool(tool):
+  return {key: tool[key] for key in ("name", "title", "description", "inputSchema", "annotations")}
+
+
+def dispatch(message):
+  method = message.get("method")
+  params = message.get("params") or {}
+  request_id = message.get("id")
+  is_request = "id" in message
+  try:
+    if method == "initialize":
+      result = handle_initialize(params)
+    elif method == "ping":
+      result = {}
+    elif method == "tools/list":
+      result = {"tools": [public_tool(tool) for tool in TOOLS]}
+    elif method == "tools/call":
+      result = handle_call(params, request_id)
+    elif method == "notifications/cancelled":
+      cancel(params.get("requestId"))
+      return
+    elif not is_request:
+      return  # Notifications this server has no use for, initialized included.
+    else:
+      send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+      return
+  except LookupError as error:
+    if is_request:
+      send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": str(error)}})
+    return
+  except Exception as error:
+    print(f"omarchy-mcp: {method} failed: {error!r}", file=sys.stderr)
+    if is_request:
+      send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error"}})
+    return
+  if is_request and request_id not in cancelled:
+    send({"jsonrpc": "2.0", "id": request_id, "result": result})
+  cancelled.discard(request_id)
+
+
+def cancel(request_id):
+  with running_lock:
+    cancelled.add(request_id)
+    processes = list(running.get(request_id, []))
+  for process in processes:
+    stop(process)
+
+
+def main():
+  workers = []
+  for line in sys.stdin:
+    line = line.strip()
+    if not line:
+      continue
+    try:
+      message = json.loads(line)
+    except ValueError:
+      send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+      continue
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
+      request_id = message.get("id") if isinstance(message, dict) else None
+      send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": "Invalid request"}})
+      continue
+    # initialize answers before anything else is read; every other request
+    # runs alongside the rest, so a long command doesn't hold up a ping or
+    # its own cancellation.
+    if message["method"] == "initialize":
+      dispatch(message)
+      continue
+    worker = threading.Thread(target=dispatch, args=(message,), daemon=True)
+    worker.start()
+    workers.append(worker)
+    workers = [w for w in workers if w.is_alive()]
+  # The client is gone: whatever is still running answers nobody.
+  with running_lock:
+    leftovers = [p for procs in running.values() for p in procs]
+  for process in leftovers:
+    stop(process)
+
+
+if __name__ == "__main__":
+  try:
+    main()
+  except KeyboardInterrupt:
+    pass
