@@ -1,0 +1,25 @@
+#!/bin/bash
+
+# Reads the screen with OCR, inside the dev VM's desktop session, for
+# test/ui-audit: what a person would read is what the audit checks for. The
+# screen is read at twice its size, which small labels need.
+#
+#   test/ui-audit-ocr has <regex>    succeeds when the screen shows matching text
+#   test/ui-audit-ocr find <word>    prints "x y", the centre of the first word
+#                                    on screen equal to it (case aside)
+
+set -euo pipefail
+
+case "${1:-}" in
+  has)
+    grim -s 2 -t png - | tesseract - - 2>/dev/null | grep -Eiq -- "$2"
+    ;;
+  find)
+    grim -s 2 -t png - | tesseract - - tsv 2>/dev/null |
+      awk -F'\t' -v word="$2" 'NR > 1 && tolower($12) == tolower(word) { print int(($7 + $9 / 2) / 2), int(($8 + $10 / 2) / 2); found = 1; exit } END { exit !found }'
+    ;;
+  *)
+    echo "Usage: test/ui-audit-ocr has <regex> | find <word>" >&2
+    exit 2
+    ;;
+esac

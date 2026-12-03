@@ -518,7 +518,7 @@ PanelWindow {
       anchors.centerIn: parent
       columns: window.vertical ? 1 : appRepeater.count + 1
 
-      AppsSlot {}
+      AppsSlot { id: appsButton }
 
       Repeater {
         id: appRepeater
@@ -663,6 +663,24 @@ PanelWindow {
         }
       }
     }
+  }
+
+  // amrchy: where the apps button and each app's slot are, in this window's
+  // coordinates, for test/ui-audit to click them (see Dock.qml's
+  // debugGeometry). Each app is named by its key, its desktop id when it has one.
+  function debugGeometry() {
+    var out = []
+    function rect(id, item) {
+      if (!item || !item.visible) return
+      var point = item.mapToItem(null, 0, 0)
+      out.push({ id: id, x: Math.round(point.x), y: Math.round(point.y), width: Math.round(item.width), height: Math.round(item.height) })
+    }
+    rect("apps", appsButton)
+    for (var i = 0; i < appRepeater.count; i++) {
+      var slot = appRepeater.itemAt(i)
+      if (slot) rect(String(slot.key), slot)
+    }
+    return out
   }
 
   component AppSlot: Slot {
