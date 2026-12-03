@@ -149,7 +149,31 @@ Item {
   property int layoutSerial: 0
   // Menus whose rows carry long labels get the wide card.
   readonly property var wideMenus: ({ "trigger.capture.screenrecord": true, "appearance.font": true, "update.kernel": true })
-  property int cardWidth: Math.min(root.dmenuActive ? Style.space(root.dmenuWidth) : (root.wideMenus[root.activeMenu] === true ? Style.space(520) : Style.space(300)), panel.width - Style.gapsOut * 2)
+  // amrchy: any other menu grows from the standard card toward the wide one
+  // as far as its widest label needs, so a label (or its longer translation)
+  // fits rather than eliding. It is measured from the menu as it opens, not
+  // as a search filters it, so the card keeps its width while typing.
+  FontMetrics {
+    id: labelMetrics
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.heading
+    font.weight: Font.Medium
+  }
+  property real widestLabel: 0
+  // Everything in a row beside its label: the card's insets, the selection
+  // border, the icon column before the label and the chevron after it.
+  readonly property real labelChrome: card.contentLeftInset + card.contentRightInset + root.rowReservedBorderLeft + root.rowReservedBorderRight + Style.space(78)
+  onDisplayRowsChanged: {
+    if (root.dmenuActive || root.filterText.length > 0) return
+    var widest = 0
+    for (var i = 0; i < root.displayRows.length; i++)
+      widest = Math.max(widest, labelMetrics.advanceWidth(String(root.displayRows[i].label || "")))
+    root.widestLabel = widest
+  }
+  property int cardWidth: Math.min(root.dmenuActive ? Style.space(root.dmenuWidth)
+    : Math.max(root.wideMenus[root.activeMenu] === true ? Style.space(520) : Style.space(300),
+               Math.min(Style.space(520), Math.ceil(root.widestLabel + root.labelChrome))),
+    panel.width - Style.gapsOut * 2)
   property int visibleRowsHeight: root.dmenuActive ? dmenuRowListHeight(layoutSerial, filterText) : rowListHeight(layoutSerial, filterText, searchDivider)
   property int cardHeight: root.dmenuActive
     ? Math.min(contentMargin * 2 + headerHeight + (mode === "input" ? 0 : contentSpacing + visibleRowsHeight), panel.height - Style.gapsOut * 2)

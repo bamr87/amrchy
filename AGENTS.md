@@ -33,6 +33,8 @@ To rename the project, edit `[identity]`, set `[previous]` to the identity you a
 
 `[preserve]` is the conflict list: upstream URLs, package names, and Discord channels that are not this fork. `[substitute]` is for exact strings that should move, such as this repo's clone URL. Binary files are renamed, not rewritten.
 
+Every mode first refuses a package name it would rewrite that `[packages] built_here` does not list: upstream publishes it, so a new one needs a `[preserve]` entry. `bin/rebrand --against <omarchy-pkgs checkout or URL>` also refuses to rewrite anything upstream's package recipes define (package names, groups, installed paths); `bin/upstream-sync check` runs it.
+
 # Upstream sync
 
 This fork diverges from upstream Omarchy and keeps up with it. `bin/upstream-sync` merges upstream onto a sync branch (status, plan, merge, decline, check, finish), `default/upstream.toml` is the policy (what to follow, the fork-owned paths, what to decline), and `.upstream/ledger.tsv` records every upstream change taken or declined, and why. An agent following [`agents/skills/upstream-sync.md`](agents/skills/upstream-sync.md) makes the calls, daily via `.github/workflows/upstream-sync.yml` (on when the repo variable `UPSTREAM_SYNC_ENABLED` is `true`), and opens one pull request that a person merges.

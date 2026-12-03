@@ -1,0 +1,115 @@
+#!/bin/bash
+
+# omarchy:summary=Put app icons on the desktop
+# omarchy:group=desktop
+# omarchy:subcommand=icons [<desktop-id>...] — Set the desktop's app icons in order, or print them
+# omarchy:subcommand=add <desktop-id>... — Put apps' icons on the desktop
+# omarchy:subcommand=remove <desktop-id>... — Take apps' icons off the desktop
+# omarchy:subcommand=clear — Take every icon off the desktop
+# omarchy:examples=omarchy desktop add omarchy-browser | omarchy desktop remove omarchy-browser
+
+set -euo pipefail
+
+source omarchy-shell-config
+
+usage() {
+  cat <<USAGE
+Usage: omarchy desktop <command> [args...]
+
+  icons [<desktop-id>...]      The desktop's app icons in order; prints them one
+                               per line when given none
+  add <desktop-id>...          Put apps' icons on the desktop, after the others
+  remove <desktop-id>...       Take apps' icons off the desktop
+  clear                        Take every icon off the desktop
+
+A desktop id is an app's .desktop file name without the extension, as
+omarchy dock pinned prints them.
+USAGE
+}
+
+# The icons shell.json lists; a missing or malformed list is no icons.
+ICONS='(.desktop.icons? // [] | if type == "array" then map(select(type == "string")) else [] end)'
+# Writes the list back under desktop, keeping the rest of the desktop object.
+SET_ICONS='.desktop = ((.desktop | if type == "object" then . else {} end) | .icons = $icons)'
+
+desktop_id() {
+  local id="${1%.desktop}"
+  [[ -n $id ]] || fail "desktop id must not be empty"
+  printf '%s\n' "$id"
+}
+
+# An id no installed app has would put up an icon that never appears, so a
+# typo fails here instead.
+installed() {
+  local dir
+  local -a dirs=("${XDG_DATA_HOME:-$HOME/.local/share}") system_dirs
+  IFS=: read -r -a system_dirs <<<"${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  dirs+=("${system_dirs[@]}")
+  for dir in "${dirs[@]}"; do
+    [[ -f $dir/applications/$1.desktop ]] && return 0
+  done
+  return 1
+}
+
+ids_json() {
+  printf '%s\n' "$@" | jq -R . | jq -s 'reduce .[] as $id ([]; if index([$id]) then . else . + [$id] end)'
+}
+
+cmd_icons() {
+  if (( $# == 0 )); then
+    jq -r "$ICONS | .[]" "$(source_file)"
+    return
+  fi
+
+  local ids=() id
+  for id in "$@"; do
+    id=$(desktop_id "$id")
+    installed "$id" || fail "no installed app has the desktop id '$id'"
+    ids+=("$id")
+  done
+  commit "$NORMALIZE | \$new as \$icons | $SET_ICONS" --argjson new "$(ids_json "${ids[@]}")"
+  echo "Set the desktop's icons"
+}
+
+cmd_add() {
+  (( $# > 0 )) || fail "add takes at least one desktop id"
+  local ids=() id
+  for id in "$@"; do
+    id=$(desktop_id "$id")
+    installed "$id" || fail "no installed app has the desktop id '$id'"
+    ids+=("$id")
+  done
+  commit "$NORMALIZE | ($ICONS + (\$new - $ICONS)) as \$icons | $SET_ICONS" --argjson new "$(ids_json "${ids[@]}")"
+  echo "Put ${ids[*]} on the desktop"
+}
+
+cmd_remove() {
+  (( $# > 0 )) || fail "remove takes at least one desktop id"
+  local ids=() id
+  for id in "$@"; do
+    ids+=("$(desktop_id "$id")")
+  done
+  commit "$NORMALIZE | ($ICONS - \$gone) as \$icons | $SET_ICONS" --argjson gone "$(ids_json "${ids[@]}")"
+  echo "Took ${ids[*]} off the desktop"
+}
+
+cmd_clear() {
+  (( $# == 0 )) || fail "clear does not take arguments"
+  commit "$NORMALIZE | [] as \$icons | $SET_ICONS"
+  echo "Took every icon off the desktop"
+}
+
+command="${1:-}"
+(( $# > 0 )) && shift
+
+case "$command" in
+  icons) cmd_icons "$@" ;;
+  add) cmd_add "$@" ;;
+  remove) cmd_remove "$@" ;;
+  clear) cmd_clear "$@" ;;
+  -h | --help | help) usage ;;
+  *)
+    usage >&2
+    exit 1
+    ;;
+esac

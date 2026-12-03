@@ -427,6 +427,12 @@ Item {
     // The layout commands call this after changing a workspace's mode.
     function refresh(): void { root.refresh() }
     function apps(): void { appGrid.toggle() }
+    // amrchy: the first screen's dock slots, in its window's coordinates, as
+    // the bar's debugBarGeometry gives its widgets; test/ui-audit clicks them.
+    function debugGeometry(): string {
+      var windows = docks.instances
+      return JSON.stringify(windows.length > 0 ? windows[0].debugGeometry() : [])
+    }
   }
 
   // An app dragged out of the app grid: the grid holds the pointer and

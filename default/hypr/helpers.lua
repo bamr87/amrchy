@@ -26,6 +26,12 @@ o.chromium_browsers = "((google-)?[cC]hrom(e|ium)|[bB]rave-(browser|origin)|[mM]
 -- return to "maximized" after leaving fullscreen would maximize a normal window.
 o.self_framed_apps = o.chromium_browsers
 
+-- amrchy: other apps that draw their own frame and window buttons unless set
+-- to the system's, as Obsidian does with its default "Hidden" frame style.
+-- Their titlebar follows what they ask the compositor for, as a browser's
+-- does, so they show one set of window buttons either way.
+o.own_frame_apps = "(md\\.obsidian\\.Obsidian|obsidian)"
+
 local function file_exists(path)
   local file = io.open(path, "r")
   if file then

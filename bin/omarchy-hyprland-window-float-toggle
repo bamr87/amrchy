@@ -1,0 +1,13 @@
+#!/bin/bash
+
+# omarchy:summary=Float a tiled window in view, or tile a floating one
+# omarchy:args=[window-address]
+
+# The active window when given no address; the titlebar's tile button gives
+# its own. o.toggle_floating (default/hypr/workspace-modes.lua) places a
+# floated window where it can be reached.
+if [[ -n ${1:-} ]]; then
+  hyprctl eval "o.toggle_floating(\"address:$1\")" >/dev/null
+else
+  hyprctl eval "o.toggle_floating()" >/dev/null
+fi

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "omarchy.desktop-icons",
+  "name": "Desktop Icons",
+  "version": "1.0.0",
+  "author": "Amrchy",
+  "description": "App icons on the desktop, for the apps shell.json lists",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "DesktopIcons.qml"
+  }
+}
