@@ -14,9 +14,11 @@
 -- mode floated it or it was floating already. Shadows and full opacity follow
 -- that tag, so a window carried out to a tiled workspace loses them.
 --
--- Titlebars are not tied to the mode: every floating window gets one, on any
--- workspace, so a dialog or a window floated with Super + T can be dragged by
--- it too.
+-- Titlebars are not tied to the mode. In Amrchy every window gets one, tiled
+-- ones too, so any window can be closed with the pointer; the
+-- titlebars-floating-only toggle limits them to floating windows, on any
+-- workspace, as upstream does, so a dialog or a window floated with Super + T
+-- can still be dragged by one.
 
 require("default.hypr.helpers")
 local paths = require("default.hypr.paths")
@@ -28,6 +30,7 @@ local OPEN_RULE = "omarchy-floating-open-"
 local LAST_WORKSPACE = 2147483647
 local TITLEBARS = "/usr/lib/omarchy-hyprland-titlebars/titlebars.so"
 local TITLEBAR_TAG = "omarchy-titlebar"
+local TITLEBARS_FLOATING_ONLY = "titlebars-floating-only"
 local TITLEBAR_HEIGHT = 30
 local CASCADE_STEP = 36
 local CASCADE_SLOTS = 4
@@ -479,11 +482,22 @@ end
 -- The plugin reloads the config once it is in, which is the pass that finds its
 -- options here. Its options reset on every load, so it draws nothing until enabled.
 --
--- The plugin draws a bar only on a floating window with its tag, and every
--- window carries the tag, so tiling a window takes its titlebar away and
--- floating it brings it back.
+-- With no workspace_tag the plugin draws a bar on every window. With the
+-- titlebars-floating-only toggle it draws one only on a floating window with
+-- the tag, and every window carries the tag, so tiling a window takes its
+-- titlebar away and floating it brings it back.
 local function titlebars_installed()
   local file = io.open(TITLEBARS, "r")
+  if not file then
+    return false
+  end
+  file:close()
+  return true
+end
+
+-- A flag file, read as window-glassy's is: whether it exists is the setting.
+local function titlebars_floating_only()
+  local file = io.open(paths.state_home .. "/omarchy/toggles/hypr/" .. TITLEBARS_FLOATING_ONLY .. ".lua", "r")
   if not file then
     return false
   end
@@ -504,13 +518,14 @@ local function titlebars()
 
   local colors = theme_colors()
   local window = [[window = "address:%WINDOW%"]]
+  local floating_only = titlebars_floating_only()
   local has_app_icon = hl.get_config("plugin.hyprbars.bar_app_icon") ~= nil
 
   hl.config({
     plugin = {
       hyprbars = {
         enabled = true,
-        workspace_tag = TITLEBAR_TAG,
+        workspace_tag = floating_only and TITLEBAR_TAG or "",
         bar_height = TITLEBAR_HEIGHT,
         bar_color = colors.titlebar,
         col = { text = colors.foreground },
@@ -552,8 +567,15 @@ local function titlebars()
   -- it, which shows as a box wherever the window isn't fully opaque.
   for _, button in ipairs({
     { icon = "×", shape = "close", action = "hyprctl dispatch 'hl.dsp.window.close({ " .. window .. " })'" },
-    -- Tiling takes the titlebar away, so Super + T is the way back.
-    { icon = "◫", shape = "tile", action = "omarchy-hyprland-window-tile %WINDOW%" },
+    -- With titlebars on floating windows only, tiling takes the titlebar away,
+    -- so Super + T is the way back. With one on every window the button
+    -- toggles, as Super + T does.
+    {
+      icon = "◫",
+      shape = "tile",
+      action = floating_only and "omarchy-hyprland-window-tile %WINDOW%"
+        or "hyprctl dispatch 'hl.dsp.window.float({ action = \"toggle\", " .. window .. " })'",
+    },
     { icon = "□", shape = "maximize", action = "hyprctl dispatch 'hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"toggle\", " .. window .. " })'" },
     -- Minimized windows wait in the dock, which brings them back.
     { icon = "−", shape = "minimize", action = "omarchy-hyprland-window-minimize %WINDOW%" },

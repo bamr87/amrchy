@@ -38,6 +38,8 @@ fork_owned = [
   "bin/omarchy-desktop",
   "shell/plugins/desktop-icons/",
   "test/shell.d/desktop-icons-test.sh",
+  "default/hypr/toggles/titlebars-floating-only.lua",
+  "bin/omarchy-hyprland-window-titlebars-toggle",
 ]
 
 # Upstream changes this fork leaves out, as regular expressions prefixed "subject:" or "path:".
