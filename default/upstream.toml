@@ -41,6 +41,8 @@ fork_owned = [
   "default/hypr/toggles/titlebars-floating-only.lua",
   "bin/omarchy-hyprland-window-titlebars-toggle",
   "bin/omarchy-hyprland-window-float-toggle",
+  "test/ui-audit",
+  "test/ui-audit-ocr",
 ]
 
 # Upstream changes this fork leaves out, as regular expressions prefixed "subject:" or "path:".
