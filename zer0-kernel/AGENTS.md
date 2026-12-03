@@ -31,7 +31,7 @@ This directory is a project inside [bamr87/amrchy](https://github.com/bamr87/amr
 
 ## Conventions
 
-- **Backlog of record:** [bamr87/amrchy's GitHub Issues](https://github.com/bamr87/amrchy/issues) about the kernel; the original repository's open issues moved there. Pick up issues labelled `agent:ready`; never touch `agent:hold` or `human-review`.
+- **Backlog of record:** [bamr87/amrchy's GitHub Issues](https://github.com/bamr87/amrchy/issues) about the kernel. The original repository's three open issues (bamr87/zer0-kernel#7–#9, still readable there) were closed with a pointer here; refile one in amrchy, linking back, to pick it up. Pick up issues labelled `agent:ready`; never touch `agent:hold` or `human-review`.
 - **Definition of Done:** the build in `.github/workflows/zer0-kernel.yml` at the repository root is green, the feature catalog entry and PRD block are updated in the same PR, and a human merged it.
 - **Decisions:** ADRs in `docs/adr/NNNN-slug.md`, indexed in `docs/adr/README.md`. Add one for anything hard to reverse.
 - **Commits:** Conventional Commits (`feat fix docs style refactor test chore perf ci build`). The PR title is the squash subject.
