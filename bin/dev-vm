@@ -36,6 +36,9 @@ Usage: bin/dev-vm <command>
                      Turn the mouse wheel over a point of the screen
   key <keys>...      Press keys, QEMU's way: meta_l-spc, esc, ret, ctrl-alt-delete
   audit [args...]    Look the desktop over systematically (test/ui-audit)
+  mcp                The worktree's MCP server (omarchy-mcp) in the VM's desktop
+                     session, over stdio, for an agent to drive the VM with:
+                     claude mcp add dev-vm -- bin/dev-vm mcp
   status             Say whether the VM is running, and how to reach it
   down               Shut the VM down; its disk keeps every change
 
@@ -376,6 +379,14 @@ cmd_ssh() {
   fi
 }
 
+# The checkout's omarchy-mcp in the desktop session, its standard input and
+# output carried over ssh, so an agent working on this tree sees and drives
+# the desktop the code runs on. It is the synced copy: sync or watch first.
+cmd_mcp() {
+  require_running
+  vm_session "exec $CHECKOUT/bin/omarchy-mcp"
+}
+
 cmd_screenshot() {
   require_running
   local target=${1:-screen.png} temp
@@ -458,6 +469,7 @@ case "$command" in
   scroll) cmd_scroll "$@" ;;
   key) cmd_key "$@" ;;
   audit) exec "$ROOT/test/ui-audit" "$@" ;;
+  mcp) cmd_mcp "$@" ;;
   -h | --help | help | "") usage ;;
   *)
     usage >&2

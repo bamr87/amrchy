@@ -16,6 +16,7 @@ The image is never written: the VM's changes go to `disk.qcow2` on top of it, an
 - `bin/dev-vm watch` syncs, then syncs again whenever a file under the worktree changes, once the burst of changes from a save has settled.
 - `bin/dev-vm ssh` opens a shell in the VM's desktop session; `bin/dev-vm ssh <command>` runs one command there, so `hyprctl` and `omarchy-shell` reach the live desktop.
 - `bin/dev-vm screenshot [file]` saves the screen as QEMU draws it, which includes the boot loader and login screens that no in-session tool can capture.
+- `bin/dev-vm mcp` runs the checkout's `omarchy-mcp` in the VM's desktop session over stdio, so an agent working on this tree can see and drive the VM: `claude mcp add dev-vm -- bin/dev-vm mcp`. [`agent-mcp.md`](agent-mcp.md) describes the tools.
 - `bin/dev-vm status` and `bin/dev-vm down`.
 
 ## How the VM runs the worktree
