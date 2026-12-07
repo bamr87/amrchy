@@ -9,8 +9,10 @@
 # the screen, and notifications. Tools that only look are marked read-only, so
 # a harness can allow them outright; tools that change something are left for
 # the harness to ask about, and every call of theirs is appended to an audit
-# log the user can read with `omarchy agent mcp log`. Nothing here is a shell:
-# a command runs as an argument list, never through one.
+# log the user can read with `omarchy agent mcp log`. A command runs as an
+# argument list, never through a shell. That keeps arguments from becoming
+# commands; it doesn't make `run` harmless, since some Omarchy commands take a
+# command line of their own.
 #
 # `omarchy agent mcp add` registers it with the agents; docs/agent-mcp.md is
 # the reference.
@@ -18,9 +20,11 @@
 import base64
 import datetime
 import difflib
+import fcntl
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -44,7 +48,13 @@ SCREENSHOTS_KEPT = 20
 PREVIEW_EDGE = 1568
 PREVIEW_MAX_BYTES = 1536 * 1024
 
+# A harness started over SSH or from a systemd unit may have none of the
+# session's environment, so here, unlike in other commands, the installed tree
+# is the fallback.
 OMARCHY_PATH = os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")
+# How long a stopped command has to go on its own, and then how long what it
+# printed is waited for.
+STOP_SECONDS = 2
 
 INSTRUCTIONS = """\
 These tools are the Omarchy desktop you are running on: Arch Linux, the Hyprland compositor, and the Omarchy shell (bar, menus, notifications).
@@ -59,10 +69,15 @@ These tools are the Omarchy desktop you are running on: Arch Linux, the Hyprland
 """
 
 write_lock = threading.Lock()
+# Guards the four below. A command starts under it too, so a cancellation or
+# the client leaving finds it either running, to stop, or not to be started.
 running_lock = threading.Lock()
 # Request id -> the processes a call has running, so a cancellation can stop them.
 running = {}
+# The requests being worked on, and those of them the client cancelled.
+active = set()
 cancelled = set()
+closing = False
 client_name = "unknown"
 
 
@@ -134,6 +149,19 @@ def clip(text, limit=OUTPUT_LIMIT):
   return f"{text[:head]}\n… [{cut} characters cut] …\n{text[-tail:]}"
 
 
+def start(argv, request_id, track=True, **pipes):
+  """Starts argv in a process group of its own, unless its call was cancelled
+  or the client left while it was being prepared."""
+  env = session_env()
+  with running_lock:
+    if closing or request_id in cancelled:
+      raise ToolError("Cancelled before it started")
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, env=env, start_new_session=True, **pipes)
+    if track:
+      running.setdefault(request_id, []).append(process)
+  return process
+
+
 def execute(argv, timeout=15, request_id=None, merge=True):
   """Runs argv without a shell or a terminal, in a process group of its own
   that a timeout or a cancellation stops whole. Answers (exit code or None
@@ -142,52 +170,58 @@ def execute(argv, timeout=15, request_id=None, merge=True):
   if argv[0].startswith("omarchy-"):
     argv = [binary_path(argv[0]), *argv[1:]]
   try:
-    process = subprocess.Popen(
-      argv,
-      stdin=subprocess.DEVNULL,
-      stdout=subprocess.PIPE,
-      stderr=subprocess.STDOUT if merge else subprocess.DEVNULL,
-      env=session_env(),
-      start_new_session=True,
-    )
+    process = start(argv, request_id, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge else subprocess.DEVNULL)
   except FileNotFoundError:
     raise ToolError(f"{argv[0]} is not installed on this machine")
   except PermissionError:
     raise ToolError(f"{argv[0]} is not executable")
-  if request_id is not None:
-    with running_lock:
-      running.setdefault(request_id, []).append(process)
   try:
     output, _ = process.communicate(timeout=timeout)
     code = process.returncode
   except subprocess.TimeoutExpired:
-    stop(process)
-    output, _ = process.communicate()
+    stop([process])
     code = None
+    try:
+      output, _ = process.communicate(timeout=STOP_SECONDS)
+    except subprocess.TimeoutExpired as late:
+      # A process that left the group (setsid) still holds the pipe: answer
+      # with what came through it so far.
+      output = late.output or b""
+      process.stdout.close()
   finally:
-    if request_id is not None:
-      with running_lock:
-        procs = running.get(request_id, [])
-        if process in procs:
-          procs.remove(process)
-        if not procs:
-          running.pop(request_id, None)
-  if request_id is not None and request_id in cancelled:
+    with running_lock:
+      procs = running.get(request_id, [])
+      if process in procs:
+        procs.remove(process)
+      if not procs:
+        running.pop(request_id, None)
+  if request_id in cancelled:
     code = None
   return code, output.decode("utf-8", "replace")
 
 
-def stop(process):
-  for sig in (signal.SIGTERM, signal.SIGKILL):
-    try:
-      os.killpg(process.pid, sig)
-    except ProcessLookupError:
-      return
-    try:
-      process.wait(timeout=2)
-      return
-    except subprocess.TimeoutExpired:
-      continue
+def signal_group(process, sig):
+  """Signals everything left in a command's group; False once nothing is. The
+  group outlives the command itself while a child of it runs."""
+  try:
+    os.killpg(process.pid, sig)
+    return True
+  except (ProcessLookupError, PermissionError):
+    return False
+
+
+def stop(processes):
+  """Ends commands and all they started: asked first, then, whatever is left
+  after STOP_SECONDS, killed."""
+  for process in processes:
+    signal_group(process, signal.SIGTERM)
+  deadline = time.monotonic() + STOP_SECONDS
+  while processes and time.monotonic() < deadline:
+    # poll() reaps a command that ended, which would count as still there.
+    processes = [p for p in processes if p.poll() is None or signal_group(p, 0)]
+    time.sleep(0.02)
+  for process in processes:
+    signal_group(process, signal.SIGKILL)
 
 
 def text_of(argv, timeout=5):
@@ -209,24 +243,35 @@ def json_of(argv, timeout=5):
     return None
 
 
-def audit(tool, arguments, result, started):
+def audit(call, tool, arguments, **outcome):
+  """Appends one line about a call: without a result before it runs, and with
+  one after. A call that ends the session, or this server, has only the first."""
   entry = {
     "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
     "client": client_name,
+    "call": call,
     "tool": tool,
     "arguments": arguments,
-    "result": result,
-    "ms": int((time.monotonic() - started) * 1000),
+    **outcome,
   }
   directory = state_dir()
   path = os.path.join(directory, "audit.jsonl")
   try:
     os.makedirs(directory, mode=0o700, exist_ok=True)
-    if os.path.exists(path) and os.path.getsize(path) > AUDIT_LIMIT_BYTES:
-      os.replace(path, path + ".1")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as log:
-      log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    # Every agent session has a server of its own writing here. The lock keeps
+    # two of them from moving the log away at once, which would lose one.
+    lock = os.open(os.path.join(directory, "audit.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+      fcntl.flock(lock, fcntl.LOCK_EX)
+      if os.path.exists(path) and os.path.getsize(path) > AUDIT_LIMIT_BYTES:
+        os.replace(path, path + ".1")
+      fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+      # Half a surrogate pair, which JSON can carry and UTF-8 can't, becomes a
+      # question mark: jq would refuse the line, and hide it from the user.
+      with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as log:
+        log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    finally:
+      os.close(lock)
   except OSError as error:
     print(f"omarchy-mcp: can't write the audit log: {error}", file=sys.stderr)
 
@@ -523,10 +568,9 @@ def tool_run(args, ctx):
     # and a pipe it inherited would hold this call until then, so it is
     # handed off with none, and only a launcher failing at once is reported.
     try:
-      launcher = subprocess.Popen(
+      launcher = start(
         [binary_path("omarchy-launch-floating-terminal-with-presentation"), line],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env=session_env(), start_new_session=True,
+        ctx["id"], track=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
       )
       code = launcher.wait(timeout=2)
     except subprocess.TimeoutExpired:
@@ -573,10 +617,13 @@ def tool_journal(args, ctx):
     argv.append("--dmesg")
   code, output = execute(argv, timeout=30, request_id=ctx["id"])
   output = output.strip()
+  # Silence from a journalctl that was stopped says nothing about the log.
+  if code is None:
+    raise ToolError("journalctl did not answer in time. Ask for fewer lines or a shorter time range.")
   # A search that matched nothing can end non-zero too; anything else that
   # does is journalctl refusing what it was asked.
   if code != 0 and output and output != "-- No entries --":
-    raise ToolError(clip(output if code is not None else "journalctl did not answer in time"))
+    raise ToolError(clip(output))
   return {"text": clip(output or "No entries.")}
 
 
@@ -604,10 +651,60 @@ def tool_hyprland(args, ctx):
     return {"text": clip(output.strip())}
 
 
+# Hyprland's configuration is Lua, and `hyprctl dispatch X` evaluates
+# `hl.dispatch(X)`, so X is code: hl.dsp.exec_cmd runs a command line, and any
+# call can sit inside another's arguments. Only these dispatchers pass, each
+# with these fields. They move, size, show and close windows and workspaces.
+# Left out on purpose: exec_cmd and exec_raw; send_shortcut, send_key_state,
+# pass and global, which press keys, and so type into a terminal; event, submap
+# and layout; window.kill and window.signal; exit and the rest of the session's.
+DISPATCHERS = {
+  "focus": {"direction", "last", "monitor", "on_current_monitor", "urgent_or_last", "window", "workspace"},
+  "group.next": {"window"},
+  "group.prev": {"window"},
+  "group.toggle": {"window"},
+  "window.alter_zorder": {"mode", "window"},
+  "window.bring_to_top": set(),
+  "window.center": {"window"},
+  "window.close": {"window"},
+  "window.cycle_next": {"floating", "next", "tiled", "window"},
+  "window.float": {"action", "window"},
+  "window.fullscreen": {"action", "mode", "window"},
+  "window.move": {"direction", "follow", "into_group", "monitor", "out_of_group", "relative", "window", "workspace", "x", "y"},
+  "window.pin": {"action", "window"},
+  "window.resize": {"relative", "window", "x", "y"},
+  "window.swap": {"direction", "next", "prev", "target", "window"},
+  "workspace.move": {"monitor", "workspace"},
+  "workspace.toggle_special": set(),
+}
+# The whole of the Lua that passes: one call, holding nothing, one string, or
+# one table of named literals. A string has no escapes and no quote of its own
+# kind, so it ends where it seems to; names, operators, comments and calls
+# have no place to be.
+LUA_STRING = r"""(?:"[^"\\\x00-\x1f\x7f]*"|'[^'\\\x00-\x1f\x7f]*')"""
+LUA_FIELD = rf"([a-z_]+) *= *(?:{LUA_STRING}|-?[0-9]+(?:\.[0-9]+)?|true|false)"
+LUA_TABLE = rf"\{{ *(?:{LUA_FIELD} *(?:, *{LUA_FIELD} *)*,? *)?\}}"
+LUA_CALL = rf"hl\.dsp\.(?P<name>[a-z_.]+)\( *(?:(?P<string>{LUA_STRING})|(?P<table>{LUA_TABLE}))? *\)"
+
+
+def dispatcher(expression):
+  """The expression, once it is one dispatcher that can't run anything."""
+  call = re.fullmatch(LUA_CALL, expression, re.ASCII)
+  if not call:
+    raise ToolError('expression must be one dispatcher with plain values, like hl.dsp.focus({ workspace = "3" }): no other calls, names or operators, and no backslashes in strings')
+  name = call["name"]
+  if name not in DISPATCHERS:
+    raise ToolError(f"hl.dsp.{name} is not allowed here. These are: {', '.join(DISPATCHERS)}")
+  if call["string"] and name != "workspace.toggle_special":
+    raise ToolError(f"hl.dsp.{name} takes a table, like {{ window = \"class:foot\" }}")
+  unknown = set(re.findall(LUA_FIELD, call["table"] or "", re.ASCII)) - DISPATCHERS[name]
+  if unknown:
+    raise ToolError(f"hl.dsp.{name} doesn't take {', '.join(sorted(unknown))} here")
+  return expression
+
+
 def tool_hyprland_dispatch(args, ctx):
-  # Hyprland's configuration is Lua, and `hyprctl dispatch` takes a
-  # dispatcher written in it: `dispatch X` runs `hl.dispatch(X)`.
-  expression = arg_string(args, "expression", r"hl\.dsp\.[a-z_.]+\(.*\)", required=True, limit=1000)
+  expression = dispatcher(arg_string(args, "expression", required=True, limit=1000))
   code, output = execute(["hyprctl", "dispatch", expression], timeout=10, request_id=ctx["id"])
   output = output.strip()
   failed = code != 0 or (output and output.lower() != "ok")
@@ -623,7 +720,7 @@ def tool_shell_ipc(args, ctx):
 
 def tool_notify(args, ctx):
   # A headline starting with a dash would read as an option.
-  headline = arg_string(args, "headline", required=True, limit=120).lstrip("-").strip()
+  headline = re.sub(r"^[\s-]+", "", arg_string(args, "headline", required=True, limit=120)).strip()
   body = args.get("body", "")
   if not isinstance(body, str) or len(body) > 2000:
     raise ToolError("body must be text of at most 2000 characters")
@@ -631,7 +728,7 @@ def tool_notify(args, ctx):
   if not headline:
     raise ToolError("headline is required")
   notifier = ["omarchy-notification-send", "--app-name", "omarchy-agent", "-g", "\U000f06a9", "-u", urgency]
-  code, output = execute(notifier + [headline, body.lstrip("-")], timeout=10)
+  code, output = execute(notifier + [headline, body.lstrip("-")], timeout=10, request_id=ctx["id"])
   if code != 0:
     raise ToolError(output.strip() or "The notification couldn't be sent")
   return {"text": "Sent.", "audit": {"exit_code": code}}
@@ -789,7 +886,7 @@ TOOLS = [
   {
     "name": "hyprland_dispatch",
     "title": "Hyprland dispatch",
-    "description": "Run one Hyprland dispatcher, written in Hyprland's Lua as `hl.dsp.<name>({ ... })`: hl.dsp.focus({ workspace = \"3\" }) or ({ window = \"class:foot\" }), hl.dsp.window.move({ workspace = \"2\" }), hl.dsp.window.float({ action = \"toggle\" }), hl.dsp.window.fullscreen(), hl.dsp.window.close({ window = \"address:0x...\" }), hl.dsp.window.pin(), hl.dsp.workspace.toggle_special(\"name\"). Windows are named as the hyprland tool's clients query lists them.",
+    "description": "Work windows and workspaces with one Hyprland dispatcher, written in Hyprland's Lua as `hl.dsp.<name>({ ... })`: hl.dsp.focus({ workspace = \"3\" }) or ({ window = \"class:foot\" }), hl.dsp.window.move({ workspace = \"2\" }), hl.dsp.window.float({ action = \"toggle\" }), hl.dsp.window.fullscreen(), hl.dsp.window.close({ window = \"address:0x...\" }), hl.dsp.window.pin(), hl.dsp.workspace.toggle_special(\"name\"). Windows are named as the hyprland tool's clients query lists them. Values are plain strings, numbers, true or false. Dispatchers that run commands, press keys or end the session are refused.",
     "inputSchema": schema({
       "expression": {"type": "string", "description": "The dispatcher, like hl.dsp.focus({ workspace = \"3\" })"},
     }, ["expression"]),
@@ -806,7 +903,7 @@ TOOLS = [
       "method": {"type": "string", "description": "Like listPlugins, toggle, open"},
       "args": {"type": "array", "items": {"type": "string"}},
     }, ["target", "method"]),
-    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
     "handler": tool_shell_ipc,
     "audit": True,
   },
@@ -844,18 +941,27 @@ def handle_call(params, request_id):
   args = params.get("arguments") or {}
   if not isinstance(args, dict):
     raise LookupError("arguments must be an object")
+  call = secrets.token_hex(6)
   started = time.monotonic()
+
+  def ended(result):
+    if tool.get("audit"):
+      audit(call, tool["name"], args, result=result, ms=int((time.monotonic() - started) * 1000))
+
+  if tool.get("audit"):
+    audit(call, tool["name"], args)
   try:
     unknown = set(args) - set(tool["inputSchema"]["properties"])
     if unknown:
       raise ToolError(f"Unknown argument: {', '.join(sorted(unknown))}")
     answer = tool["handler"](args, {"id": request_id})
   except ToolError as error:
-    if tool.get("audit"):
-      audit(tool["name"], args, {"refused": str(error)}, started)
+    ended({"refused": str(error)})
     return {"content": [{"type": "text", "text": str(error)}], "isError": True}
-  if tool.get("audit"):
-    audit(tool["name"], args, answer.get("audit", {"ok": not answer.get("error")}), started)
+  except Exception as error:
+    ended({"failed": repr(error)[:500]})
+    raise
+  ended(answer.get("audit", {"ok": not answer.get("error")}))
   result = {}
   if "structured" in answer:
     structured = answer["structured"]
@@ -909,19 +1015,30 @@ def dispatch(message):
     return
   if is_request and request_id not in cancelled:
     send({"jsonrpc": "2.0", "id": request_id, "result": result})
-  cancelled.discard(request_id)
+
+
+def work(message):
+  """Dispatches a message on a thread of its own, then forgets its request."""
+  try:
+    dispatch(message)
+  finally:
+    if "id" in message:
+      with running_lock:
+        active.discard(message["id"])
+        cancelled.discard(message["id"])
 
 
 def cancel(request_id):
   with running_lock:
+    # One that was answered already has nothing to cancel.
+    if request_id not in active:
+      return
     cancelled.add(request_id)
     processes = list(running.get(request_id, []))
-  for process in processes:
-    stop(process)
+  stop(processes)
 
 
-def main():
-  workers = []
+def serve():
   for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -931,8 +1048,8 @@ def main():
     except ValueError:
       send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
       continue
-    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
-      request_id = message.get("id") if isinstance(message, dict) else None
+    request_id = message.get("id") if isinstance(message, dict) else None
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str) or isinstance(request_id, (dict, list)):
       send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": "Invalid request"}})
       continue
     # initialize answers before anything else is read; every other request
@@ -941,19 +1058,34 @@ def main():
     if message["method"] == "initialize":
       dispatch(message)
       continue
-    worker = threading.Thread(target=dispatch, args=(message,), daemon=True)
-    worker.start()
-    workers.append(worker)
-    workers = [w for w in workers if w.is_alive()]
-  # The client is gone: whatever is still running answers nobody.
-  with running_lock:
-    leftovers = [p for procs in running.values() for p in procs]
-  for process in leftovers:
-    stop(process)
+    # Noted here rather than on the thread, so a cancellation read next always
+    # finds it.
+    if "id" in message:
+      with running_lock:
+        active.add(request_id)
+    threading.Thread(target=work, args=(message,), daemon=True).start()
+
+
+def main():
+  """Serves until the client closes the input, or ends this process: a harness
+  may send SIGINT or SIGTERM without closing it first."""
+  global closing
+  ending = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+  for sig in ending:
+    if signal.getsignal(sig) != signal.SIG_IGN:
+      signal.signal(sig, lambda *_: sys.exit(0))
+  try:
+    serve()
+  finally:
+    # The client is gone: whatever is still running answers nobody, and
+    # nothing more starts. A second signal doesn't cut this short.
+    for sig in ending:
+      signal.signal(sig, signal.SIG_IGN)
+    with running_lock:
+      closing = True
+      leftovers = [p for procs in running.values() for p in procs]
+    stop(leftovers)
 
 
 if __name__ == "__main__":
-  try:
-    main()
-  except KeyboardInterrupt:
-    pass
+  main()
