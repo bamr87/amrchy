@@ -11,16 +11,17 @@
 # Omarchy command, the journal, Hyprland, the shell, the screen and
 # notifications. This registers it with the harnesses that speak MCP, in the
 # place each keeps the servers it starts for every session. Claude Code also
-# gets the tools that only look, and show nothing private, allowed outright;
-# the rest it asks about, as it does for any tool. docs/agent-mcp.md is the
+# gets a few of the tools allowed outright (allowed_tools below); the rest are
+# left to its permission mode, as any tool is. docs/agent-mcp.md is the
 # reference.
 
 set -euo pipefail
 
 server=omarchy
 supported=(claude codex)
-# Allowed without asking. journal, diagnostics and screenshot only read too,
-# but what they show can be private, so they ask.
+# Allowed without asking. status and hyprland show window titles, and notify
+# puts a notification on the screen. journal, diagnostics and screenshot only
+# read too, but what they show is more private, so they ask.
 allowed_tools=(status commands command_help hyprland notify)
 audit_log="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/mcp/audit.jsonl"
 # Set by remove: choosing an agent as the default adds the tools on its own
@@ -69,38 +70,63 @@ registered() {
   esac
 }
 
+register() {
+  case "$1" in
+  claude) claude mcp add --scope user "$server" -- omarchy-mcp >/dev/null ;;
+  codex) codex mcp add "$server" -- omarchy-mcp >/dev/null ;;
+  esac
+}
+
+unregister() {
+  case "$1" in
+  claude) claude mcp remove --scope user "$server" >/dev/null ;;
+  codex) codex mcp remove "$server" >/dev/null ;;
+  esac
+}
+
+# The file itself, not a link to it: dotfile managers link settings.json, and
+# so does an added account's home, and replacing the link would cut it off.
 claude_settings() {
-  echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+  realpath -m "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
 }
 
 # Adds (+) or takes out (-) the allowed tools in Claude Code's permissions,
-# leaving every other rule as it was, in its order. A settings file that isn't
-# JSON is left alone: rewriting it would lose what it holds.
+# leaving every other rule as it was, in its order. A settings file that can't
+# be read as settings is left alone: rewriting it would lose what it holds.
+# Callers carry on past a failure, which turns set -e off in here, so every
+# step that could leave a bad file checks for itself.
 claude_allow() {
-  local op=$1 settings rules tmp
+  local op=$1 settings rules edit tmp=""
   settings=$(claude_settings)
   rules=$(printf "mcp__${server}__%s\n" "${allowed_tools[@]}" | jq -R . | jq -sc .)
   if [[ ! -f $settings ]]; then
     [[ $op == "-" ]] && return 0
-    mkdir -p "$(dirname "$settings")"
-    jq -n --argjson rules "$rules" '{permissions: {allow: $rules}}' >"$settings"
-    return 0
+    mkdir -p "$(dirname "$settings")" &&
+      jq -n --argjson rules "$rules" '{permissions: {allow: $rules}}' >"$settings"
+    return
   fi
-  if ! jq -e 'type == "object"' "$settings" &>/dev/null; then
-    echo "$settings isn't valid JSON, so its permissions were left alone." >&2
+  if ! jq -e 'type == "object" and (.permissions | type == "null" or (type == "object" and (.allow | type == "null" or type == "array")))' "$settings" &>/dev/null; then
+    echo "$settings isn't valid JSON settings, so its permissions were left alone." >&2
     return 1
   fi
-  tmp=$(mktemp "$settings.XXXXXX")
   if [[ $op == "+" ]]; then
-    jq --argjson rules "$rules" '.permissions.allow = ((.permissions.allow // []) as $have | $have + ($rules - $have))' "$settings" >"$tmp"
+    edit='.permissions.allow = ((.permissions.allow // []) as $have | $have + ($rules - $have))'
   else
-    jq --argjson rules "$rules" 'if .permissions.allow then .permissions.allow -= $rules else . end' "$settings" >"$tmp"
+    edit='if .permissions.allow then .permissions.allow -= $rules else . end'
   fi
-  mv "$tmp" "$settings"
+  if tmp=$(mktemp "$settings.XXXXXX") && jq --argjson rules "$rules" "$edit" "$settings" >"$tmp" &&
+    chmod --reference="$settings" "$tmp" && mv -f "$tmp" "$settings"; then
+    return 0
+  fi
+  [[ -n $tmp ]] && rm -f "$tmp"
+  echo "Couldn't write $settings, so its permissions were left alone." >&2
+  return 1
 }
 
+# One agent that fails doesn't keep the rest from being added or removed; the
+# command still ends with an error.
 add() {
-  local agent
+  local agent result=0
   if [[ $quiet == "true" ]]; then
     [[ -e $off_flag ]] && return 0
   else
@@ -113,34 +139,51 @@ add() {
     fi
     if registered "$agent"; then
       say "$(name_of "$agent") already has Omarchy's tools."
-    else
-      case "$agent" in
-      claude) claude mcp add --scope user "$server" -- omarchy-mcp >/dev/null ;;
-      codex) codex mcp add "$server" -- omarchy-mcp >/dev/null ;;
-      esac
+    elif register "$agent"; then
       say "$(name_of "$agent") has Omarchy's tools from its next session."
+    else
+      echo "$(name_of "$agent") didn't take Omarchy's tools." >&2
+      result=1
+      continue
     fi
-    [[ $agent == "claude" ]] && claude_allow +
+    if [[ $agent == "claude" ]]; then
+      claude_allow + || result=1
+    fi
   done
-  return 0
+  return "$result"
 }
 
 remove() {
-  local agent
+  local agent result=0
   mkdir -p "$(dirname "$off_flag")"
   touch "$off_flag"
   for agent in $(agents_from "$@"); do
     omarchy-cmd-present "$agent" || continue
     if registered "$agent"; then
-      case "$agent" in
-      claude) claude mcp remove --scope user "$server" >/dev/null ;;
-      codex) codex mcp remove "$server" >/dev/null ;;
-      esac
-      say "$(name_of "$agent") no longer has Omarchy's tools."
+      if unregister "$agent"; then
+        say "$(name_of "$agent") no longer has Omarchy's tools."
+      else
+        echo "$(name_of "$agent") still has Omarchy's tools: removing them failed." >&2
+        result=1
+      fi
     fi
-    [[ $agent == "claude" ]] && claude_allow -
+    if [[ $agent == "claude" ]]; then
+      claude_allow - || result=1
+    fi
   done
-  return 0
+  return "$result"
+}
+
+# One line for each action in the log. Each is written down twice, before it
+# runs and once it ended, so only one that never ended (it logged the session
+# out, or the agent quit) is shown by its first line. A line that can't be read
+# is shown rather than left out.
+actions() {
+  jq -Rrn '
+    [inputs | . as $line | try fromjson catch {arguments: $line, result: "unreadable"}]
+    | (reduce (.[] | select(has("result"))) as $line ({}; .[$line.call // ""] = true)) as $ended
+    | .[] | select(has("result") or ($ended[.call // ""] | not))
+    | "\(.time)  \(.client)  \(.tool) \(.arguments | tojson)  → \(if has("result") then .result | tojson else "started, and no end was logged" end)"' "$audit_log"
 }
 
 status() {
@@ -156,7 +199,7 @@ status() {
   done
   [[ -e $off_flag ]] && echo "Taken away by hand: choosing an agent won't add them back."
   if [[ -f $audit_log ]]; then
-    echo "$(wc -l <"$audit_log") actions logged in $audit_log"
+    echo "$(actions | wc -l) actions logged in $audit_log"
   fi
 }
 
@@ -170,8 +213,7 @@ log() {
     echo "No agent has changed anything through Omarchy's tools yet."
     return 0
   fi
-  tail -n "$lines" "$audit_log" | jq -r '
-    "\(.time)  \(.client)  \(.tool) \(.arguments | tojson)  → \(.result | tojson)"'
+  actions | tail -n "$lines"
 }
 
 command=${1:-status}
