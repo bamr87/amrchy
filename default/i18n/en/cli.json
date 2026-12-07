@@ -15,6 +15,8 @@
   "agents.addedNotSelected": "Added %1, but couldn't switch new sessions to it.",
   "agents.allOver": "All %1 accounts are over %2%",
   "agents.atLimit": "%1 is at %2% of a %3 limit",
+  "agents.backendBroken": "Claude Code's backend settings can't be read",
+  "agents.backendBrokenBody": "Nothing was started. Choose again with omarchy agent backend local, auto or cloud",
   "agents.backendDown": "%1 isn't answering",
   "agents.backendDownBody": "Start its server, or let Claude Code use your subscription again: omarchy agent backend cloud",
   "agents.durationDaysHours": "%1d %2h",

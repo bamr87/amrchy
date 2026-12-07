@@ -30,21 +30,35 @@ fail() {
   exit "${2:-1}"
 }
 
+# Nothing, rather than an error, when there is no choice yet or no such key.
 setting() {
-  jq -r --arg key "$1" '.[$key] // empty | tostring' "$config" 2>/dev/null
+  jq -r --arg key "$1" '.[$key] // empty | tostring' "$config" 2>/dev/null || true
+}
+
+# Whether the settings say where requests go. Ones that don't may have said
+# local, so they never count as the subscription.
+readable() {
+  jq -e -s 'length == 1 and (.[0] | type == "object" and (.mode == "cloud" or
+    ((.mode == "local" or .mode == "auto") and ([.url, .model] | all(type == "string" and . != "")))))' "$config" &>/dev/null
+}
+
+# A launch from the hotkey has no terminal left to say why nothing started.
+start_nothing() {
+  omarchy-notification-send -u critical "$1" "$2" || true
+  fail "$3" 2
 }
 
 # Whether anything answers at the URL at all, which is all a launch can wait
 # for: a model that loads slowly still answers its server's root at once.
 answers() {
   local code
-  code=$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$1" 2>/dev/null) || true
+  code=$(curl --noproxy '*' -s -o /dev/null -m 2 -w '%{http_code}' "$1" 2>/dev/null) || true
   [[ -n $code && $code != "000" ]]
 }
 
 # Ollama's own API, at the URL being set up.
 ollama_api() {
-  curl -fsS -m "${3:-10}" "$url/api/$1" ${2:+-d "$2"}
+  curl --noproxy '*' -fsS -m "${3:-10}" "$url/api/$1" ${2:+-d "$2"}
 }
 
 # --- exec ---------------------------------------------------------------------
@@ -55,28 +69,23 @@ exec_with_backend() {
   if [[ ! -f $config ]]; then
     exec "$@"
   fi
-  # Unreadable settings never stand between the user and Claude: they mean
-  # the subscription, as no settings do.
-  if ! jq -e 'type == "object"' "$config" &>/dev/null; then
-    echo "Ignoring $config, which isn't valid JSON; Claude Code uses your subscription." >&2
-    exec "$@"
+  if ! readable; then
+    start_nothing "$(omarchy-i18n agents.backendBroken)" "$(omarchy-i18n agents.backendBrokenBody)" \
+      "$config can't be read, and it may have said to stay on this machine, so nothing was started. Choose again with: omarchy agent backend local, auto or cloud"
   fi
   mode=$(setting mode)
   backend_url=$(setting url)
   model=$(setting model)
   key_file=$(setting keyFile)
   context=$(setting context)
-  [[ $mode == "local" || $mode == "auto" ]] || exec "$@"
-  if [[ -z $backend_url || -z $model ]]; then
-    echo "$config names no model; Claude Code uses your subscription." >&2
+  if [[ $mode == "cloud" ]]; then
     exec "$@"
   fi
   if ! answers "$backend_url"; then
-    # Never the subscription instead: local was chosen to keep the work
-    # here. A launch from the hotkey has no terminal left to say so in.
+    # Never the subscription instead: local was chosen to keep the work here.
     if [[ $mode == "local" ]]; then
-      omarchy-notification-send -u critical "$(omarchy-i18n agents.backendDown "$model")" "$(omarchy-i18n agents.backendDownBody)" || true
-      fail "Nothing answers at $backend_url, where $model should be. Start it, or run: omarchy agent backend cloud" 2
+      start_nothing "$(omarchy-i18n agents.backendDown "$model")" "$(omarchy-i18n agents.backendDownBody)" \
+        "Nothing answers at $backend_url, where $model should be. Start it, or run: omarchy agent backend cloud"
     fi
     [[ -t 2 ]] && echo "Claude Code: $model isn't answering at $backend_url, so this session uses your subscription." >&2
     exec "$@"
@@ -93,19 +102,51 @@ exec_with_backend() {
   mkdir -p "$local_home"
   seed_local_home
   [[ -t 2 ]] && echo "Claude Code: $model on this machine ($backend_url)" >&2
-  exec env -u ANTHROPIC_API_KEY \
-    CLAUDE_CONFIG_DIR="$local_home" \
+  # Claude Code takes its provider, address and credentials from variables of
+  # these names. Any the session has would beat the ones below
+  # (CLAUDE_CODE_USE_BEDROCK, ANTHROPIC_UNIX_SOCKET) or hand the local server a
+  # cloud key (ANTHROPIC_CUSTOM_HEADERS), and a later release may add more, so
+  # all of them go.
+  unset "${!ANTHROPIC_@}" "${!CLAUDE_CODE_USE_@}" "${!CLAUDE_CODE_OAUTH_@}" "${!CLAUDE_CODE_API_@}"
+  # A proxy would be handed every prompt on its way to this machine's server.
+  local host=${backend_url#*://}
+  host=${host%%/*}
+  if [[ $host == "["* ]]; then
+    host=${host#[}
+    host=${host%%]*}
+  else
+    host=${host%%:*}
+  fi
+  export NO_PROXY="${NO_PROXY:-${no_proxy:-}},$host"
+  export no_proxy=$NO_PROXY
+  # Exported rather than given to env, whose arguments other users can read.
+  export CLAUDE_CONFIG_DIR="$local_home" \
     ANTHROPIC_BASE_URL="$backend_url" \
     ANTHROPIC_AUTH_TOKEN="$token" \
     ANTHROPIC_MODEL="$model" \
+    ANTHROPIC_DEFAULT_FABLE_MODEL="$model" \
     ANTHROPIC_DEFAULT_OPUS_MODEL="$model" \
     ANTHROPIC_DEFAULT_SONNET_MODEL="$model" \
     ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" \
     CLAUDE_CODE_SUBAGENT_MODEL="$model" \
     CLAUDE_CODE_MAX_CONTEXT_TOKENS="$context" \
     CLAUDE_CODE_MAX_OUTPUT_TOKENS="$output" \
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-    "$@"
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+  if [[ ${1##*/} == "claude" ]]; then
+    exec "$1" --settings "$(local_settings "$backend_url")" "${@:2}"
+  else
+    exec "$@"
+  fi
+}
+
+# A repository's .claude/settings.json can set variables over the environment's,
+# and with them send a local session to Bedrock or any address, even in a folder
+# nobody trusted (claude -p). Settings given on the command line come after it.
+# These hold no key, since arguments can be read by other users.
+local_settings() {
+  jq -nc --arg url "$1" --arg noProxy "$NO_PROXY" '{env: ({
+    ANTHROPIC_BASE_URL: $url, NO_PROXY: $noProxy, no_proxy: $noProxy, ANTHROPIC_UNIX_SOCKET: ""
+  } + ([["BEDROCK", "VERTEX", "FOUNDRY", "MANTLE", "GATEWAY", "ANTHROPIC_AWS", "ANTHROPIC_GOOGLE_CLOUD"][] | {("CLAUDE_CODE_USE_" + .): ""}] | add))}'
 }
 
 # The local home follows the Omarchy theme as ~/.claude does: the same theme
@@ -160,11 +201,12 @@ tools_models_hint() {
 
 # Claude Code's own request, in miniature: the server must answer Anthropic's
 # Messages API with this model, or Claude Code would fail on its first turn.
+# The key goes to curl through a pipe: its arguments are in the process list.
 probe_messages() {
   local model=$1 token=$2 answer
-  answer=$(curl -sS -m 300 "$url/v1/messages" \
+  answer=$(curl --noproxy '*' -sS -m 300 "$url/v1/messages" \
     -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
-    -H "x-api-key: $token" -H "authorization: Bearer $token" \
+    -H @<(printf 'x-api-key: %s\nauthorization: Bearer %s\n' "$token" "$token") \
     -d "$(jq -nc --arg m "$model" '{model: $m, max_tokens: 1, messages: [{role: "user", content: "Hi"}]}')" 2>&1) || true
   jq -e '.type == "message"' <<<"$answer" &>/dev/null ||
     fail "$url doesn't answer Anthropic's Messages API for $model, so Claude Code can't use it: ${answer:0:300}" 2
@@ -207,9 +249,15 @@ choose() {
   echo "Checking that $model answers Claude Code's requests (loading it can take a minute)..."
   probe_messages "$model" "$token"
 
-  mkdir -p "$(dirname "$config")"
+  # Whole or not at all, so a write cut short never leaves half a choice, and
+  # into the file a dotfile manager's link points to.
+  local target tmp
+  target=$(realpath -m "$config")
+  mkdir -p "$(dirname "$target")"
+  tmp=$(mktemp "$target.XXXXXX")
   jq -n --arg mode "$mode" --arg url "$url" --arg model "$model" --arg keyFile "$key_file" --argjson context "$context" \
-    '{mode: $mode, url: $url, model: $model, context: $context} + (if $keyFile == "" then {} else {keyFile: $keyFile} end)' >"$config"
+    '{mode: $mode, url: $url, model: $model, context: $context} + (if $keyFile == "" then {} else {keyFile: $keyFile} end)' >"$tmp"
+  mv -f "$tmp" "$target"
   if [[ $mode == "local" ]]; then
     echo "Claude Code now uses $model on this machine. Go back with: omarchy agent backend cloud"
   else
@@ -221,6 +269,9 @@ choose() {
 
 status() {
   local mode model backend_url
+  if [[ -f $config ]] && ! readable; then
+    fail "Claude Code: won't start, because $config can't be read. Choose again with: omarchy agent backend local, auto or cloud"
+  fi
   mode=$(setting mode)
   case "$mode" in
   local | auto)
