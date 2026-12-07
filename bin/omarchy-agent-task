@@ -8,7 +8,7 @@
 # omarchy:subcommand=stop <id> — Stop a running task
 # omarchy:subcommand=resume [id] — Open the task's session in a terminal, to carry on from where it stopped
 # omarchy:subcommand=clean [days] — Forget finished tasks older than this many days (30)
-# omarchy:examples=omarchy agent task run "Find out why my Wi-Fi dropped this morning" | omarchy agent task run --read-only --dir ~/Work/app "Review the last commit" | omarchy agent task list
+# omarchy:examples=omarchy agent task run "Find out why my Wi-Fi dropped this morning" | omarchy agent task run --read-only --dir ~/Work/app "Look for bugs in the date parser" | omarchy agent task list
 
 # A task is Claude Code run headless (-p) as a transient systemd user unit, so
 # it outlives the terminal that started it, runs beside other tasks, and stops
@@ -22,8 +22,11 @@ set -euo pipefail
 
 tasks_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/agent-tasks"
 # What a --read-only task may use: Claude Code's reading tools, and Omarchy's
-# reading tools when the agent has them (omarchy agent mcp).
-read_only_tools="Read,Grep,Glob,mcp__omarchy__status,mcp__omarchy__commands,mcp__omarchy__command_help,mcp__omarchy__journal,mcp__omarchy__diagnostics,mcp__omarchy__hyprland"
+# reading tools when the machine has them (omarchy agent mcp). Omarchy's other
+# tools are denied by name, which beats a rule of the user's that allows them.
+read_only_builtin="Read,Grep,Glob"
+read_only_tools="$read_only_builtin,mcp__omarchy__status,mcp__omarchy__commands,mcp__omarchy__command_help,mcp__omarchy__journal,mcp__omarchy__diagnostics,mcp__omarchy__hyprland"
+read_only_denied="mcp__omarchy__run,mcp__omarchy__hyprland_dispatch,mcp__omarchy__shell_ipc,mcp__omarchy__notify,mcp__omarchy__screenshot"
 robot=$'\U000f06a9'
 
 fail() {
@@ -50,7 +53,16 @@ resolve() {
 }
 
 field() {
-  jq -r --arg key "$2" '.[$key] // empty | tostring' "$tasks_dir/$1/$3.json" 2>/dev/null
+  jq -r --arg key "$2" '.[$key] // empty | tostring' "$tasks_dir/$1/$3.json" 2>/dev/null || true
+}
+
+# Runs a jq filter over a task's transcript, whose messages it reads with
+# `events`. A task stopped or killed leaves none, or a last line cut short:
+# what isn't a whole message is skipped.
+transcript() {
+  local file="$tasks_dir/$1/transcript.jsonl"
+  [[ -f $file ]] || file=/dev/null
+  jq -Rrn "${@:3}" "def events: inputs | fromjson? | objects; $2" "$file"
 }
 
 # done, failed or stopped once it ended; running while its unit runs; a task
@@ -97,7 +109,11 @@ start() {
   if [[ $worktree == "true" ]] && ! git -C "$dir" rev-parse --show-toplevel &>/dev/null; then
     fail "--worktree needs a git repository, and $dir isn't in one" 2
   fi
-  [[ -n $name ]] || name=$(head -n1 <<<"$prompt" | cut -c1-60)
+  if [[ $worktree == "true" && $read_only == "true" ]]; then
+    fail "--read-only changes nothing, and --worktree makes a branch: choose one" 2
+  fi
+  # By characters: systemd refuses a description with half of one.
+  [[ -n $name ]] || name=$(jq -Rrn 'input | .[0:60]' <<<"$prompt")
 
   # Ids sort as the tasks started, to a ten-thousandth of a second, so the
   # newest is first however quickly they came.
@@ -128,7 +144,7 @@ start() {
 
 # Runs inside the unit: the agent, then its result and the notification.
 run_task() {
-  local id=$1 folder="$tasks_dir/$1" dir model session read_only worktree home code=0
+  local id=$1 folder="$tasks_dir/$1" dir model session read_only worktree home servers code=0
   dir=$(field "$id" dir task)
   model=$(field "$id" model task)
   session=$(field "$id" session task)
@@ -143,7 +159,17 @@ run_task() {
   [[ -n $model ]] && command+=(--model "$model")
   [[ $worktree == "true" ]] && command+=(--worktree "task-$id")
   if [[ $read_only == "true" ]]; then
-    command+=(--permission-mode dontAsk --allowedTools "$read_only_tools")
+    # An allow list only adds to what the user's and the repository's settings
+    # allow, so the rest is taken away instead: no built-in tool but the
+    # reading ones, no MCP server but Omarchy's, no slash commands (they can
+    # run shell lines), and none of the repository's settings, whose hooks run
+    # commands. The user's own settings stay, for the files they deny reading.
+    servers='{"mcpServers":{}}'
+    if omarchy-cmd-present omarchy-mcp && ! omarchy-toggle-enabled agent-mcp-off; then
+      servers='{"mcpServers":{"omarchy":{"command":"omarchy-mcp"}}}'
+    fi
+    command+=(--permission-mode dontAsk --tools "$read_only_builtin" --allowedTools "$read_only_tools" --disallowedTools "$read_only_denied")
+    command+=(--setting-sources user --strict-mcp-config --mcp-config "$servers" --disable-slash-commands)
   else
     command+=(--permission-mode auto)
   fi
@@ -157,11 +183,10 @@ run_task() {
 }
 
 finish() {
-  local id=$1 code=$2 folder="$tasks_dir/$1" result name headline body
-  result=$(jq -c 'select(.type == "result")' "$folder/transcript.jsonl" 2>/dev/null | tail -n1)
-  [[ -n $result ]] || result='{}'
-  jq -n --argjson r "$result" --argjson code "$code" --arg finished "$(date -Iseconds)" --arg stderr "$(tail -c 2000 "$folder/stderr.log" 2>/dev/null)" '
-    {
+  local id=$1 code=$2 folder="$tasks_dir/$1" name headline body
+  transcript "$id" '
+    (reduce (events | select(.type == "result")) as $event ({}; $event)) as $r
+    | {
       state: (if $code == 0 and ($r.subtype // "") == "success" and ($r.is_error // false) == false then "done" else "failed" end),
       exitCode: $code,
       finished: $finished,
@@ -169,7 +194,7 @@ finish() {
       turns: $r.num_turns,
       costUsd: $r.total_cost_usd,
       durationMs: $r.duration_ms
-    }' >"$folder/result.json"
+    }' --argjson code "$code" --arg finished "$(date -Iseconds)" --arg stderr "$(tail -c 2000 "$folder/stderr.log" 2>/dev/null)" >"$folder/result.json"
 
   name=$(field "$id" name task)
   if [[ $(field "$id" state result) == "done" ]]; then
@@ -177,7 +202,9 @@ finish() {
   else
     headline=$(omarchy-i18n agents.taskFailed "$name")
   fi
-  body=$(field "$id" result result | tr '\n' ' ' | cut -c1-240)
+  # By characters, since a notification with half of one is never shown, and
+  # without a leading dash, which would make the answer an option.
+  body=$(field "$id" result result | jq -Rrs 'gsub("\\s+"; " ") | sub("^[ -]+"; "") | .[0:240]')
   [[ -n $body ]] || body=$(omarchy-i18n agents.taskOpen)
   omarchy-notification-send --app-name omarchy-agent -g "$robot" "$headline" "$body" --exec omarchy-agent-task resume "$id" || true
 }
@@ -205,7 +232,9 @@ show() {
   if [[ -f $tasks_dir/$id/result.json ]]; then
     printf '\nAnswer\n%s\n' "$(field "$id" result result)"
   fi
-  printf '\nCarry on with: omarchy agent task resume %s\n' "$id"
+  if [[ $(state_of "$id") != "running" ]]; then
+    printf '\nCarry on with: omarchy agent task resume %s\n' "$id"
+  fi
 }
 
 log() {
@@ -215,16 +244,17 @@ log() {
     echo "Nothing yet."
     return 0
   }
-  jq -r '
+  transcript "$id" '
     def clip: tostring | gsub("\\s+"; " ") | .[0:200];
-    if .type == "system" and .subtype == "init" then "· started in \(.cwd) on \(.model)"
+    events
+    | if .type == "system" and .subtype == "init" then "· started in \(.cwd) on \(.model)"
     elif .type == "assistant" then
       (.message.content[]? | if .type == "text" then "▸ \(.text)" elif .type == "tool_use" then "→ \(.name) \(.input | tojson | clip)" else empty end)
     elif .type == "user" then
       (.message.content[]? | select(type == "object" and .type == "tool_result")
         | "  ← \(.content | if type == "array" then map(.text? // "") | join(" ") else . end | clip)")
     elif .type == "result" then "· \(.subtype) after \(.num_turns) turns"
-    else empty end' "$tasks_dir/$id/transcript.jsonl" 2>/dev/null
+    else empty end'
 }
 
 stop_task() {
@@ -238,12 +268,15 @@ stop_task() {
   echo "Stopped $id"
 }
 
-# The session opens where it ran: its own worktree, when it made one.
+# The session opens where it ran: its own worktree, when it made one. It is an
+# ordinary session from here on, in auto mode, a read-only task's included.
 resume() {
   local id cwd session inline=()
   id=$(resolve "${1:-}")
+  # Two Claude Codes writing one session would tangle it.
+  [[ $(state_of "$id") != "running" ]] || fail "$id is still running. Wait for it, or stop it first: omarchy agent task stop $id"
   session=$(field "$id" session task)
-  cwd=$(jq -r 'select(.type == "system" and .subtype == "init") | .cwd' "$tasks_dir/$id/transcript.jsonl" 2>/dev/null | head -n1)
+  cwd=$(transcript "$id" 'first(events | select(.type == "system" and .subtype == "init") | .cwd // empty)')
   [[ -n $cwd && -d $cwd ]] || cwd=$(field "$id" dir task)
   cd "$cwd"
   [[ -t 0 && -t 1 ]] && inline=(--inline)
