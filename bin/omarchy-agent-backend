@@ -1,0 +1,305 @@
+#!/bin/bash
+
+# omarchy:summary=Choose where Claude Code's requests go: your subscription or a model on this machine
+# omarchy:subcommand=status — Show the choice, and whether the local model answers
+# omarchy:subcommand=cloud — Claude Code uses your Claude subscription (the default)
+# omarchy:subcommand=local [--model <name>] [--url <url>] [--key-file <path>] [--context <tokens>] — Claude Code uses a model on this machine
+# omarchy:subcommand=auto [--model <name>] [--url <url>] [--key-file <path>] [--context <tokens>] — The local model while it answers, your subscription when it doesn't
+# omarchy:subcommand=exec <command> [args...] — Run a command that starts Claude Code with the chosen backend's environment
+# omarchy:examples=omarchy agent backend local --model qwen3:8b | omarchy agent backend auto | omarchy agent backend cloud
+
+# Claude Code talks to Anthropic's Messages API wherever ANTHROPIC_BASE_URL
+# points, so a local server that speaks it can stand in for the subscription.
+# Ollama does natively, which makes it the first backend; any other server
+# that answers /v1/messages works with --url (and --key-file for a bearer key).
+# omarchy-agent starts Claude through `exec`, so the hotkey, the menu, crash
+# hand-offs and background tasks follow the choice. docs/agent-backend.md is
+# the reference.
+
+set -euo pipefail
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/agents/claude-backend.json"
+# A Claude Code home of the local model's own: the user's plugins, hooks and
+# MCP servers would fill a small model's context before it read a word.
+local_home="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/agents/claude-local"
+default_url="http://127.0.0.1:11434"
+default_context=32768
+
+fail() {
+  echo "$1" >&2
+  exit "${2:-1}"
+}
+
+# Nothing, rather than an error, when there is no choice yet or no such key.
+setting() {
+  jq -r --arg key "$1" '.[$key] // empty | tostring' "$config" 2>/dev/null || true
+}
+
+# Whether the settings say where requests go. Ones that don't may have said
+# local, so they never count as the subscription.
+readable() {
+  jq -e -s 'length == 1 and (.[0] | type == "object" and (.mode == "cloud" or
+    ((.mode == "local" or .mode == "auto") and ([.url, .model] | all(type == "string" and . != "")))))' "$config" &>/dev/null
+}
+
+# A launch from the hotkey has no terminal left to say why nothing started.
+start_nothing() {
+  omarchy-notification-send -u critical "$1" "$2" || true
+  fail "$3" 2
+}
+
+# Whether anything answers at the URL at all, which is all a launch can wait
+# for: a model that loads slowly still answers its server's root at once.
+answers() {
+  local code
+  code=$(curl --noproxy '*' -s -o /dev/null -m 2 -w '%{http_code}' "$1" 2>/dev/null) || true
+  [[ -n $code && $code != "000" ]]
+}
+
+# Ollama's own API, at the URL being set up.
+ollama_api() {
+  curl --noproxy '*' -fsS -m "${3:-10}" "$url/api/$1" ${2:+-d "$2"}
+}
+
+# --- exec ---------------------------------------------------------------------
+
+exec_with_backend() {
+  (( $# )) || fail "exec needs a command, like: omarchy agent backend exec claude"
+  local mode backend_url model key_file context output
+  if [[ ! -f $config ]]; then
+    exec "$@"
+  fi
+  if ! readable; then
+    start_nothing "$(omarchy-i18n agents.backendBroken)" "$(omarchy-i18n agents.backendBrokenBody)" \
+      "$config can't be read, and it may have said to stay on this machine, so nothing was started. Choose again with: omarchy agent backend local, auto or cloud"
+  fi
+  mode=$(setting mode)
+  backend_url=$(setting url)
+  model=$(setting model)
+  key_file=$(setting keyFile)
+  context=$(setting context)
+  if [[ $mode == "cloud" ]]; then
+    exec "$@"
+  fi
+  if ! answers "$backend_url"; then
+    # Never the subscription instead: local was chosen to keep the work here.
+    if [[ $mode == "local" ]]; then
+      start_nothing "$(omarchy-i18n agents.backendDown "$model")" "$(omarchy-i18n agents.backendDownBody)" \
+        "Nothing answers at $backend_url, where $model should be. Start it, or run: omarchy agent backend cloud"
+    fi
+    [[ -t 2 ]] && echo "Claude Code: $model isn't answering at $backend_url, so this session uses your subscription." >&2
+    exec "$@"
+  fi
+  [[ ${context:-} =~ ^[0-9]+$ ]] || context=$default_context
+  # A quarter of the window for the answer: with Claude Code's own 32K
+  # reserve, a 32K model has no room left and compacts on every turn.
+  output=$(( context / 4 < 8192 ? context / 4 : 8192 ))
+  local token=local
+  if [[ -n $key_file ]]; then
+    [[ -r $key_file ]] || fail "Can't read the key in $key_file" 2
+    token=$(head -n1 "$key_file")
+  fi
+  mkdir -p "$local_home"
+  seed_local_home
+  [[ -t 2 ]] && echo "Claude Code: $model on this machine ($backend_url)" >&2
+  # Claude Code takes its provider, address and credentials from variables of
+  # these names. Any the session has would beat the ones below
+  # (CLAUDE_CODE_USE_BEDROCK, ANTHROPIC_UNIX_SOCKET) or hand the local server a
+  # cloud key (ANTHROPIC_CUSTOM_HEADERS), and a later release may add more, so
+  # all of them go.
+  unset "${!ANTHROPIC_@}" "${!CLAUDE_CODE_USE_@}" "${!CLAUDE_CODE_OAUTH_@}" "${!CLAUDE_CODE_API_@}"
+  # A proxy would be handed every prompt on its way to this machine's server.
+  local host=${backend_url#*://}
+  host=${host%%/*}
+  if [[ $host == "["* ]]; then
+    host=${host#[}
+    host=${host%%]*}
+  else
+    host=${host%%:*}
+  fi
+  export NO_PROXY="${NO_PROXY:-${no_proxy:-}},$host"
+  export no_proxy=$NO_PROXY
+  # Exported rather than given to env, whose arguments other users can read.
+  export CLAUDE_CONFIG_DIR="$local_home" \
+    ANTHROPIC_BASE_URL="$backend_url" \
+    ANTHROPIC_AUTH_TOKEN="$token" \
+    ANTHROPIC_MODEL="$model" \
+    ANTHROPIC_DEFAULT_FABLE_MODEL="$model" \
+    ANTHROPIC_DEFAULT_OPUS_MODEL="$model" \
+    ANTHROPIC_DEFAULT_SONNET_MODEL="$model" \
+    ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" \
+    CLAUDE_CODE_SUBAGENT_MODEL="$model" \
+    CLAUDE_CODE_MAX_CONTEXT_TOKENS="$context" \
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS="$output" \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+  if [[ ${1##*/} == "claude" ]]; then
+    exec "$1" --settings "$(local_settings "$backend_url")" "${@:2}"
+  else
+    exec "$@"
+  fi
+}
+
+# A repository's .claude/settings.json can set variables over the environment's,
+# and with them send a local session to Bedrock or any address, even in a folder
+# nobody trusted (claude -p). Settings given on the command line come after it.
+# These hold no key, since arguments can be read by other users.
+local_settings() {
+  jq -nc --arg url "$1" --arg noProxy "$NO_PROXY" '{env: ({
+    ANTHROPIC_BASE_URL: $url, NO_PROXY: $noProxy, no_proxy: $noProxy, ANTHROPIC_UNIX_SOCKET: ""
+  } + ([["BEDROCK", "VERTEX", "FOUNDRY", "MANTLE", "GATEWAY", "ANTHROPIC_AWS", "ANTHROPIC_GOOGLE_CLOUD"][] | {("CLAUDE_CODE_USE_" + .): ""}] | add))}'
+}
+
+# The local home follows the Omarchy theme as ~/.claude does: the same theme
+# files, and the setting that picks them, once.
+seed_local_home() {
+  local main="$HOME/.claude"
+  if [[ -d $main/themes && ! -e $local_home/themes ]]; then
+    ln -s "$main/themes" "$local_home/themes"
+  fi
+  if [[ ! -f $local_home/settings.json ]] && jq -e '.theme == "custom:omarchy"' "$main/settings.json" &>/dev/null; then
+    echo '{"theme": "custom:omarchy"}' >"$local_home/settings.json"
+  fi
+}
+
+# --- local / auto -------------------------------------------------------------
+
+# The model Claude Code will be pointed at, made ready on Ollama: one that can
+# call tools, with a window that holds Claude Code's prompt. Ollama runs a
+# model in a small window unless its Modelfile says otherwise, so a model
+# without num_ctx gets a sibling that sets it, made from the same weights.
+ollama_ready_model() {
+  local name=$1 want=$2 show params num_ctx max derived
+  show=$(ollama_api show "$(jq -nc --arg m "$name" '{model: $m}')" 2>/dev/null) ||
+    fail "Ollama has no model $name. Fetch one with: ollama pull $name" 2
+  jq -e '.capabilities // [] | index("tools")' <<<"$show" >/dev/null ||
+    fail "$name can't call tools, and Claude Code needs a model that can. $(tools_models_hint)" 2
+  params=$(jq -r '.parameters // ""' <<<"$show")
+  num_ctx=$(awk '$1 == "num_ctx" { print $2 }' <<<"$params" | tail -1)
+  max=$(jq -r '[.model_info // {} | to_entries[] | select(.key | endswith(".context_length")) | .value][0] // 0' <<<"$show")
+  (( max > 0 && max < want )) && want=$max
+  (( want >= 16384 )) || fail "$name holds only $want tokens, and Claude Code's own prompt needs more than 16K." 2
+  if [[ -n $num_ctx ]] && (( num_ctx >= want )); then
+    echo "$name $num_ctx"
+    return 0
+  fi
+  derived="${name//[:\/]/-}-claude"
+  ollama_api create "$(jq -nc --arg m "$derived" --arg from "$name" --argjson ctx "$want" '{model: $m, from: $from, parameters: {num_ctx: $ctx}, stream: false}')" 120 >/dev/null ||
+    fail "Ollama couldn't make $derived from $name" 2
+  echo "Made $derived: $name with a $want-token window, which Claude Code needs." >&2
+  echo "$derived $want"
+}
+
+tools_models_hint() {
+  local names
+  names=$(ollama_api tags 2>/dev/null | jq -r '[.models[]? | select((.capabilities // ["tools"]) | index("tools")) | .name] | join(", ")') || true
+  if [[ -n $names ]]; then
+    echo "Models here that can: $names."
+  else
+    echo "Fetch one with, say: ollama pull qwen3:8b"
+  fi
+}
+
+# Claude Code's own request, in miniature: the server must answer Anthropic's
+# Messages API with this model, or Claude Code would fail on its first turn.
+# The key goes to curl through a pipe: its arguments are in the process list.
+probe_messages() {
+  local model=$1 token=$2 answer
+  answer=$(curl --noproxy '*' -sS -m 300 "$url/v1/messages" \
+    -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
+    -H @<(printf 'x-api-key: %s\nauthorization: Bearer %s\n' "$token" "$token") \
+    -d "$(jq -nc --arg m "$model" '{model: $m, max_tokens: 1, messages: [{role: "user", content: "Hi"}]}')" 2>&1) || true
+  jq -e '.type == "message"' <<<"$answer" &>/dev/null ||
+    fail "$url doesn't answer Anthropic's Messages API for $model, so Claude Code can't use it: ${answer:0:300}" 2
+}
+
+choose() {
+  local mode=$1
+  shift
+  local model="" key_file="" context=$default_context token=local ready
+  url=$default_url
+  while (( $# )); do
+    case "$1" in
+    --model) model=${2:?--model needs a name}; shift 2 ;;
+    --url) url=${2:?--url needs an address}; shift 2 ;;
+    --key-file) key_file=${2:?--key-file needs a path}; shift 2 ;;
+    --context) context=${2:?--context needs a number of tokens}; shift 2 ;;
+    *) fail "Unknown option: $1" 2 ;;
+    esac
+  done
+  url=${url%/}
+  [[ $context =~ ^[0-9]+$ ]] || fail "--context takes a number of tokens, like 32768" 2
+  if [[ -n $key_file ]]; then
+    key_file=$(realpath "$key_file")
+    [[ -r $key_file ]] || fail "Can't read the key in $key_file" 2
+    token=$(head -n1 "$key_file")
+  fi
+  answers "$url" || fail "Nothing answers at $url. Start the model's server first (for Ollama: systemctl start ollama)." 2
+
+  if ollama_api version &>/dev/null; then
+    if [[ -z $model ]]; then
+      model=$(setting model)
+      [[ -n $model ]] || fail "Name the model with --model. $(tools_models_hint)" 2
+    fi
+    # Not a process substitution: a refusal in there would exit only it.
+    ready=$(ollama_ready_model "$model" "$context") || exit
+    read -r model context <<<"$ready"
+  else
+    [[ -n $model ]] || fail "Name the model with --model: the server at $url isn't Ollama, so its models can't be listed here." 2
+  fi
+  echo "Checking that $model answers Claude Code's requests (loading it can take a minute)..."
+  probe_messages "$model" "$token"
+
+  # Whole or not at all, so a write cut short never leaves half a choice, and
+  # into the file a dotfile manager's link points to.
+  local target tmp
+  target=$(realpath -m "$config")
+  mkdir -p "$(dirname "$target")"
+  tmp=$(mktemp "$target.XXXXXX")
+  jq -n --arg mode "$mode" --arg url "$url" --arg model "$model" --arg keyFile "$key_file" --argjson context "$context" \
+    '{mode: $mode, url: $url, model: $model, context: $context} + (if $keyFile == "" then {} else {keyFile: $keyFile} end)' >"$tmp"
+  mv -f "$tmp" "$target"
+  if [[ $mode == "local" ]]; then
+    echo "Claude Code now uses $model on this machine. Go back with: omarchy agent backend cloud"
+  else
+    echo "Claude Code uses $model while it answers at $url, and your subscription when it doesn't."
+  fi
+}
+
+# --- status / cloud -----------------------------------------------------------
+
+status() {
+  local mode model backend_url
+  if [[ -f $config ]] && ! readable; then
+    fail "Claude Code: won't start, because $config can't be read. Choose again with: omarchy agent backend local, auto or cloud"
+  fi
+  mode=$(setting mode)
+  case "$mode" in
+  local | auto)
+    model=$(setting model)
+    backend_url=$(setting url)
+    if answers "$backend_url"; then
+      echo "Claude Code: $model on this machine ($mode), answering at $backend_url"
+    elif [[ $mode == "auto" ]]; then
+      echo "Claude Code: your subscription for now; $model isn't answering at $backend_url"
+    else
+      echo "Claude Code: $model on this machine, but nothing answers at $backend_url"
+    fi
+    ;;
+  *) echo "Claude Code: your subscription" ;;
+  esac
+}
+
+cloud() {
+  rm -f "$config"
+  echo "Claude Code uses your subscription."
+}
+
+command=${1:-status}
+(( $# )) && shift
+case "$command" in
+status) status ;;
+cloud) cloud ;;
+local | auto) choose "$command" "$@" ;;
+exec) exec_with_backend "$@" ;;
+*) fail "Usage: omarchy agent backend [status|cloud|local|auto|exec] (see omarchy agent backend --help)" ;;
+esac
