@@ -1,0 +1,235 @@
+#!/bin/bash
+
+# omarchy:summary=Give coding agents this desktop as tools, over MCP
+# omarchy:subcommand=add [claude|codex...] — Hand Omarchy's tools to the agents, every installed one by default
+# omarchy:subcommand=remove [claude|codex...] — Take them away, and stop adding them to agents chosen later
+# omarchy:subcommand=status — Show which agents have them
+# omarchy:subcommand=log [lines] — Show what agents changed through them, newest last
+# omarchy:examples=omarchy agent mcp add | omarchy agent mcp add claude | omarchy agent mcp log 50
+
+# omarchy-mcp serves the desktop to an agent as MCP tools: its state, every
+# Omarchy command, the journal, Hyprland, the shell, the screen and
+# notifications. This registers it with the harnesses that speak MCP, in the
+# place each keeps the servers it starts for every session. Claude Code also
+# gets a few of the tools allowed outright (allowed_tools below); the rest are
+# left to its permission mode, as any tool is. docs/agent-mcp.md is the
+# reference.
+
+set -euo pipefail
+
+server=omarchy
+supported=(claude codex)
+# Allowed without asking. status and hyprland show window titles, and notify
+# puts a notification on the screen. journal, diagnostics and screenshot only
+# read too, but what they show is more private, so they ask.
+allowed_tools=(status commands command_help hyprland notify)
+audit_log="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/mcp/audit.jsonl"
+# Set by remove: choosing an agent as the default adds the tools on its own
+# (add --quiet), and stops doing so once they were taken away. Adding them
+# by hand clears it.
+off_flag="$HOME/.local/state/omarchy/toggles/agent-mcp-off"
+quiet=false
+
+say() {
+  [[ $quiet == "true" ]] || echo "$@"
+}
+
+name_of() {
+  case "$1" in
+  claude) echo "Claude Code" ;;
+  codex) echo "Codex" ;;
+  esac
+}
+
+# The agents named, or every supported one that is installed.
+agents_from() {
+  local agent
+  if (( $# == 0 )); then
+    for agent in "${supported[@]}"; do
+      omarchy-cmd-present "$agent" && echo "$agent"
+    done
+    return 0
+  fi
+  for agent in "$@"; do
+    case "$agent" in
+    claude | claude-code) echo claude ;;
+    codex) echo codex ;;
+    *)
+      # Picking any agent as the default lands here: one that doesn't speak
+      # MCP to a local server simply has nothing to add.
+      [[ $quiet == "true" ]] || echo "$agent can't use Omarchy's tools yet; Claude Code and Codex can." >&2
+      ;;
+    esac
+  done
+}
+
+registered() {
+  case "$1" in
+  claude) claude mcp get "$server" &>/dev/null ;;
+  codex) codex mcp get "$server" &>/dev/null ;;
+  esac
+}
+
+register() {
+  case "$1" in
+  claude) claude mcp add --scope user "$server" -- omarchy-mcp >/dev/null ;;
+  codex) codex mcp add "$server" -- omarchy-mcp >/dev/null ;;
+  esac
+}
+
+unregister() {
+  case "$1" in
+  claude) claude mcp remove --scope user "$server" >/dev/null ;;
+  codex) codex mcp remove "$server" >/dev/null ;;
+  esac
+}
+
+# The file itself, not a link to it: dotfile managers link settings.json, and
+# so does an added account's home, and replacing the link would cut it off.
+claude_settings() {
+  realpath -m "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+}
+
+# Adds (+) or takes out (-) the allowed tools in Claude Code's permissions,
+# leaving every other rule as it was, in its order. A settings file that can't
+# be read as settings is left alone: rewriting it would lose what it holds.
+# Callers carry on past a failure, which turns set -e off in here, so every
+# step that could leave a bad file checks for itself.
+claude_allow() {
+  local op=$1 settings rules edit tmp=""
+  settings=$(claude_settings)
+  rules=$(printf "mcp__${server}__%s\n" "${allowed_tools[@]}" | jq -R . | jq -sc .)
+  if [[ ! -f $settings ]]; then
+    [[ $op == "-" ]] && return 0
+    mkdir -p "$(dirname "$settings")" &&
+      jq -n --argjson rules "$rules" '{permissions: {allow: $rules}}' >"$settings"
+    return
+  fi
+  if ! jq -e 'type == "object" and (.permissions | type == "null" or (type == "object" and (.allow | type == "null" or type == "array")))' "$settings" &>/dev/null; then
+    echo "$settings isn't valid JSON settings, so its permissions were left alone." >&2
+    return 1
+  fi
+  if [[ $op == "+" ]]; then
+    edit='.permissions.allow = ((.permissions.allow // []) as $have | $have + ($rules - $have))'
+  else
+    edit='if .permissions.allow then .permissions.allow -= $rules else . end'
+  fi
+  if tmp=$(mktemp "$settings.XXXXXX") && jq --argjson rules "$rules" "$edit" "$settings" >"$tmp" &&
+    chmod --reference="$settings" "$tmp" && mv -f "$tmp" "$settings"; then
+    return 0
+  fi
+  [[ -n $tmp ]] && rm -f "$tmp"
+  echo "Couldn't write $settings, so its permissions were left alone." >&2
+  return 1
+}
+
+# One agent that fails doesn't keep the rest from being added or removed; the
+# command still ends with an error.
+add() {
+  local agent result=0
+  if [[ $quiet == "true" ]]; then
+    [[ -e $off_flag ]] && return 0
+  else
+    rm -f "$off_flag"
+  fi
+  for agent in $(agents_from "$@"); do
+    if ! omarchy-cmd-present "$agent"; then
+      echo "$(name_of "$agent") isn't installed. Install it with: omarchy install ai cli $agent" >&2
+      continue
+    fi
+    if registered "$agent"; then
+      say "$(name_of "$agent") already has Omarchy's tools."
+    elif register "$agent"; then
+      say "$(name_of "$agent") has Omarchy's tools from its next session."
+    else
+      echo "$(name_of "$agent") didn't take Omarchy's tools." >&2
+      result=1
+      continue
+    fi
+    if [[ $agent == "claude" ]]; then
+      claude_allow + || result=1
+    fi
+  done
+  return "$result"
+}
+
+remove() {
+  local agent result=0
+  mkdir -p "$(dirname "$off_flag")"
+  touch "$off_flag"
+  for agent in $(agents_from "$@"); do
+    omarchy-cmd-present "$agent" || continue
+    if registered "$agent"; then
+      if unregister "$agent"; then
+        say "$(name_of "$agent") no longer has Omarchy's tools."
+      else
+        echo "$(name_of "$agent") still has Omarchy's tools: removing them failed." >&2
+        result=1
+      fi
+    fi
+    if [[ $agent == "claude" ]]; then
+      claude_allow - || result=1
+    fi
+  done
+  return "$result"
+}
+
+# One line for each action in the log. Each is written down twice, before it
+# runs and once it ended, so only one that never ended (it logged the session
+# out, or the agent quit) is shown by its first line. A line that can't be read
+# is shown rather than left out.
+actions() {
+  jq -Rrn '
+    [inputs | . as $line | try fromjson catch {arguments: $line, result: "unreadable"}]
+    | (reduce (.[] | select(has("result"))) as $line ({}; .[$line.call // ""] = true)) as $ended
+    | .[] | select(has("result") or ($ended[.call // ""] | not))
+    | "\(.time)  \(.client)  \(.tool) \(.arguments | tojson)  → \(if has("result") then .result | tojson else "started, and no end was logged" end)"' "$audit_log"
+}
+
+status() {
+  local agent
+  for agent in "${supported[@]}"; do
+    if omarchy-cmd-missing "$agent"; then
+      echo "$(name_of "$agent"): not installed"
+    elif registered "$agent"; then
+      echo "$(name_of "$agent"): has Omarchy's tools"
+    else
+      echo "$(name_of "$agent"): doesn't have them (omarchy agent mcp add $agent)"
+    fi
+  done
+  [[ -e $off_flag ]] && echo "Taken away by hand: choosing an agent won't add them back."
+  if [[ -f $audit_log ]]; then
+    echo "$(actions | wc -l) actions logged in $audit_log"
+  fi
+}
+
+log() {
+  local lines=${1:-20}
+  if [[ ! $lines =~ ^[1-9][0-9]*$ ]]; then
+    echo "log takes a number of lines, like 50" >&2
+    exit 2
+  fi
+  if [[ ! -s $audit_log ]]; then
+    echo "No agent has changed anything through Omarchy's tools yet."
+    return 0
+  fi
+  actions | tail -n "$lines"
+}
+
+command=${1:-status}
+(( $# )) && shift
+if [[ ${1:-} == "--quiet" ]]; then
+  quiet=true
+  shift
+fi
+
+case "$command" in
+add) add "$@" ;;
+remove) remove "$@" ;;
+status) status ;;
+log) log "$@" ;;
+*)
+  echo "Usage: omarchy agent mcp [add [claude|codex...]|remove [claude|codex...]|status|log [lines]]" >&2
+  exit 1
+  ;;
+esac

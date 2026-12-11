@@ -45,6 +45,12 @@ fork_owned = [
   "test/ui-audit-ocr",
   "zer0-kernel/",
   ".github/workflows/zer0-kernel.yml",
+  "plans/agent-os.md",
+  "bin/omarchy-mcp",
+  "bin/omarchy-agent-mcp",
+  "docs/agent-mcp.md",
+  "test/shell.d/agent-mcp-test.sh",
+  "migrations/1796317804.sh",
 ]
 
 # Upstream changes this fork leaves out, as regular expressions prefixed "subject:" or "path:".
