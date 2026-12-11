@@ -1,0 +1,310 @@
+#!/bin/bash
+
+# omarchy:summary=Run coding agent tasks in the background, and follow them
+# omarchy:subcommand=run [--dir <path>] [--name <text>] [--read-only] [--worktree] [--model <model>] [--] <prompt...> — Start a task in the background, and print its id
+# omarchy:subcommand=list — Every task, newest first, and how it went
+# omarchy:subcommand=show [id] — A task's prompt, state and answer (the latest by default)
+# omarchy:subcommand=log [id] — Each step the agent took
+# omarchy:subcommand=stop <id> — Stop a running task
+# omarchy:subcommand=resume [id] — Open the task's session in a terminal, to carry on from where it stopped
+# omarchy:subcommand=clean [days] — Forget finished tasks older than this many days (30)
+# omarchy:examples=omarchy agent task run "Find out why my Wi-Fi dropped this morning" | omarchy agent task run --read-only --dir ~/Work/app "Look for bugs in the date parser" | omarchy agent task list
+
+# A task is Claude Code run headless (-p) as a transient systemd user unit, so
+# it outlives the terminal that started it, runs beside other tasks, and stops
+# like any service. Each keeps its prompt, its transcript and its result in a
+# folder of its own, and says how it went with a notification that opens its
+# session to carry on. Nobody is there to answer a permission prompt, so none
+# is ever asked: a task runs on a fixed profile, --read-only (reading tools
+# only) or the launcher's auto mode. docs/agent-tasks.md is the reference.
+
+set -euo pipefail
+
+tasks_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/agent-tasks"
+# What a --read-only task may use: Claude Code's reading tools, and Omarchy's
+# reading tools when the machine has them (omarchy agent mcp). Omarchy's other
+# tools are denied by name, which beats a rule of the user's that allows them.
+read_only_builtin="Read,Grep,Glob"
+read_only_tools="$read_only_builtin,mcp__omarchy__status,mcp__omarchy__commands,mcp__omarchy__command_help,mcp__omarchy__journal,mcp__omarchy__diagnostics,mcp__omarchy__hyprland"
+read_only_denied="mcp__omarchy__run,mcp__omarchy__hyprland_dispatch,mcp__omarchy__shell_ipc,mcp__omarchy__notify,mcp__omarchy__screenshot"
+robot=$'\U000f06a9'
+
+fail() {
+  echo "$1" >&2
+  exit "${2:-1}"
+}
+
+unit_of() {
+  echo "omarchy-agent-task-$1.service"
+}
+
+# A task by its id, a unique start of one, or the latest when none is given.
+resolve() {
+  local want=${1:-} matches=()
+  [[ -d $tasks_dir ]] || fail "No agent tasks yet. Start one with: omarchy agent task run \"<prompt>\""
+  if [[ -z $want || $want == "last" ]]; then
+    mapfile -t matches < <(ls -1 "$tasks_dir" | sort -r | head -n1)
+  else
+    [[ $want =~ ^[0-9a-f-]+$ ]] || fail "No task $want"
+    mapfile -t matches < <(ls -1 "$tasks_dir" | grep "^$want" || true)
+  fi
+  (( ${#matches[@]} == 1 )) || fail "$( (( ${#matches[@]} == 0 )) && echo "No task $want" || echo "More than one task starts with $want")"
+  echo "${matches[0]}"
+}
+
+field() {
+  jq -r --arg key "$2" '.[$key] // empty | tostring' "$tasks_dir/$1/$3.json" 2>/dev/null || true
+}
+
+# Runs a jq filter over a task's transcript, whose messages it reads with
+# `events`. A task stopped or killed leaves none, or a last line cut short:
+# what isn't a whole message is skipped.
+transcript() {
+  local file="$tasks_dir/$1/transcript.jsonl"
+  [[ -f $file ]] || file=/dev/null
+  jq -Rrn "${@:3}" "def events: inputs | fromjson? | objects; $2" "$file"
+}
+
+# done, failed or stopped once it ended; running while its unit runs; a task
+# whose unit is gone without a result was stopped or killed.
+state_of() {
+  local id=$1 state
+  state=$(field "$id" state result)
+  if [[ -n $state ]]; then
+    echo "$state"
+  elif systemctl --user is-active --quiet "$(unit_of "$id")" 2>/dev/null; then
+    echo running
+  else
+    echo stopped
+  fi
+}
+
+# --- run ----------------------------------------------------------------------
+
+start() {
+  local dir="" name="" read_only=false worktree=false model="" prompt id session folder
+  while (( $# )); do
+    case "$1" in
+    --dir) dir=${2:?--dir needs a path}; shift 2 ;;
+    --name) name=${2:?--name needs text}; shift 2 ;;
+    --read-only) read_only=true; shift ;;
+    --worktree) worktree=true; shift ;;
+    --model) model=${2:?--model needs a model}; shift 2 ;;
+    --) shift; break ;;
+    -*) fail "Unknown option: $1" 2 ;;
+    *) break ;;
+    esac
+  done
+  prompt="$*"
+  [[ -n ${prompt//[[:space:]]/} ]] || fail "Usage: omarchy agent task run [options] <prompt...>" 2
+  omarchy-cmd-present claude || fail "Tasks run Claude Code, which isn't installed. Install it with: omarchy install ai cli claude"
+
+  # Agents won't remember trust for the home directory, as the launcher knows.
+  if [[ -z $dir ]]; then
+    dir=$PWD
+    [[ $dir == "$HOME" && -d $HOME/Work ]] && dir=$HOME/Work
+  fi
+  [[ -d $dir ]] || fail "No folder $dir"
+  dir=$(realpath "$dir")
+  if [[ $worktree == "true" ]] && ! git -C "$dir" rev-parse --show-toplevel &>/dev/null; then
+    fail "--worktree needs a git repository, and $dir isn't in one" 2
+  fi
+  if [[ $worktree == "true" && $read_only == "true" ]]; then
+    fail "--read-only changes nothing, and --worktree makes a branch: choose one" 2
+  fi
+  # By characters: systemd refuses a description with half of one.
+  [[ -n $name ]] || name=$(jq -Rrn 'input | .[0:60]' <<<"$prompt")
+
+  # Ids sort as the tasks started, to a ten-thousandth of a second, so the
+  # newest is first however quickly they came.
+  mkdir -p "$tasks_dir"
+  chmod 700 "$tasks_dir"
+  until id="$(date +%Y%m%d-%H%M%S-%4N)" && mkdir -m 700 "$tasks_dir/$id" 2>/dev/null; do :; done
+  session=$(cat /proc/sys/kernel/random/uuid)
+  folder="$tasks_dir/$id"
+  printf '%s\n' "$prompt" >"$folder/prompt.txt"
+  jq -n --arg id "$id" --arg name "$name" --arg dir "$dir" --arg model "$model" --arg session "$session" \
+    --argjson readOnly "$read_only" --argjson worktree "$worktree" --arg created "$(date -Iseconds)" \
+    '{id: $id, name: $name, dir: $dir, model: $model, session: $session, readOnly: $readOnly, worktree: $worktree, created: $created}' \
+    >"$folder/task.json"
+
+  # The unit starts from the user manager's environment, which may not have
+  # the PATH this shell found Claude Code on, nor the tree and the state and
+  # config folders it uses: the task must run where it was written down.
+  local pass=(--setenv=PATH="$PATH") var
+  for var in OMARCHY_PATH XDG_STATE_HOME XDG_CONFIG_HOME; do
+    [[ -n ${!var:-} ]] && pass+=(--setenv="$var=${!var}")
+  done
+  systemd-run --user --quiet --collect --unit="$(unit_of "$id")" --description="Agent task: $name" \
+    --working-directory="$dir" "${pass[@]}" -- omarchy-agent-task _run "$id"
+  echo "$id"
+  [[ -t 1 ]] && echo "Started. Follow it with: omarchy agent task show $id" >&2
+  return 0
+}
+
+# Runs inside the unit: the agent, then its result and the notification.
+run_task() {
+  local id=$1 folder="$tasks_dir/$1" dir model session read_only worktree home servers code=0
+  dir=$(field "$id" dir task)
+  model=$(field "$id" model task)
+  session=$(field "$id" session task)
+  read_only=$(field "$id" readOnly task)
+  worktree=$(field "$id" worktree task)
+  if ! cd "$dir" 2>/dev/null; then
+    echo "The folder $dir is gone." >"$folder/stderr.log"
+    finish "$id" 1
+    return 0
+  fi
+  local command=(claude -p --verbose --output-format stream-json --session-id "$session" --permission-prompts none)
+  [[ -n $model ]] && command+=(--model "$model")
+  [[ $worktree == "true" ]] && command+=(--worktree "task-$id")
+  if [[ $read_only == "true" ]]; then
+    # An allow list only adds to what the user's and the repository's settings
+    # allow, so the rest is taken away instead: no built-in tool but the
+    # reading ones, no MCP server but Omarchy's, no slash commands (they can
+    # run shell lines), and none of the repository's settings, whose hooks run
+    # commands. The user's own settings stay, for the files they deny reading.
+    servers='{"mcpServers":{}}'
+    if omarchy-cmd-present omarchy-mcp && ! omarchy-toggle-enabled agent-mcp-off; then
+      servers='{"mcpServers":{"omarchy":{"command":"omarchy-mcp"}}}'
+    fi
+    command+=(--permission-mode dontAsk --tools "$read_only_builtin" --allowedTools "$read_only_tools" --disallowedTools "$read_only_denied")
+    command+=(--setting-sources user --strict-mcp-config --mcp-config "$servers" --disable-slash-commands)
+  else
+    command+=(--permission-mode auto)
+  fi
+  # The backend the launcher follows (omarchy agent backend), and the active
+  # account's home, as a session the hotkey opens would have.
+  omarchy-cmd-present omarchy-agent-backend && command=(omarchy-agent-backend exec "${command[@]}")
+  home=$(omarchy-agent-account-home claude 2>/dev/null || true)
+  [[ -n $home ]] && export CLAUDE_CONFIG_DIR=$home
+  "${command[@]}" <"$folder/prompt.txt" >"$folder/transcript.jsonl" 2>"$folder/stderr.log" || code=$?
+  finish "$id" "$code"
+}
+
+finish() {
+  local id=$1 code=$2 folder="$tasks_dir/$1" name headline body
+  transcript "$id" '
+    (reduce (events | select(.type == "result")) as $event ({}; $event)) as $r
+    | {
+      state: (if $code == 0 and ($r.subtype // "") == "success" and ($r.is_error // false) == false then "done" else "failed" end),
+      exitCode: $code,
+      finished: $finished,
+      result: ($r.result // (if $stderr != "" then $stderr else null end)),
+      turns: $r.num_turns,
+      costUsd: $r.total_cost_usd,
+      durationMs: $r.duration_ms
+    }' --argjson code "$code" --arg finished "$(date -Iseconds)" --arg stderr "$(tail -c 2000 "$folder/stderr.log" 2>/dev/null)" >"$folder/result.json"
+
+  name=$(field "$id" name task)
+  if [[ $(field "$id" state result) == "done" ]]; then
+    headline=$(omarchy-i18n agents.taskDone "$name")
+  else
+    headline=$(omarchy-i18n agents.taskFailed "$name")
+  fi
+  # By characters, since a notification with half of one is never shown, and
+  # without a leading dash, which would make the answer an option.
+  body=$(field "$id" result result | jq -Rrs 'gsub("\\s+"; " ") | sub("^[ -]+"; "") | .[0:240]')
+  [[ -n $body ]] || body=$(omarchy-i18n agents.taskOpen)
+  omarchy-notification-send --app-name omarchy-agent -g "$robot" "$headline" "$body" --exec omarchy-agent-task resume "$id" || true
+}
+
+# --- follow -------------------------------------------------------------------
+
+list() {
+  local id state
+  [[ -d $tasks_dir ]] && [[ -n $(ls -A "$tasks_dir") ]] || {
+    echo "No agent tasks yet. Start one with: omarchy agent task run \"<prompt>\""
+    return 0
+  }
+  while read -r id; do
+    state=$(state_of "$id")
+    printf '%s  %-8s %s\n' "$id" "$state" "$(field "$id" name task)"
+  done < <(ls -1 "$tasks_dir" | sort -r)
+}
+
+show() {
+  local id
+  id=$(resolve "${1:-}")
+  printf 'Task     %s\nState    %s\nFolder   %s\nSession  %s\n' "$id" "$(state_of "$id")" "$(field "$id" dir task)" "$(field "$id" session task)"
+  [[ $(field "$id" readOnly task) == "true" ]] && echo "Profile  read-only"
+  printf '\nPrompt\n%s\n' "$(cat "$tasks_dir/$id/prompt.txt")"
+  if [[ -f $tasks_dir/$id/result.json ]]; then
+    printf '\nAnswer\n%s\n' "$(field "$id" result result)"
+  fi
+  if [[ $(state_of "$id") != "running" ]]; then
+    printf '\nCarry on with: omarchy agent task resume %s\n' "$id"
+  fi
+}
+
+log() {
+  local id
+  id=$(resolve "${1:-}")
+  [[ -s $tasks_dir/$id/transcript.jsonl ]] || {
+    echo "Nothing yet."
+    return 0
+  }
+  transcript "$id" '
+    def clip: tostring | gsub("\\s+"; " ") | .[0:200];
+    events
+    | if .type == "system" and .subtype == "init" then "· started in \(.cwd) on \(.model)"
+    elif .type == "assistant" then
+      (.message.content[]? | if .type == "text" then "▸ \(.text)" elif .type == "tool_use" then "→ \(.name) \(.input | tojson | clip)" else empty end)
+    elif .type == "user" then
+      (.message.content[]? | select(type == "object" and .type == "tool_result")
+        | "  ← \(.content | if type == "array" then map(.text? // "") | join(" ") else . end | clip)")
+    elif .type == "result" then "· \(.subtype) after \(.num_turns) turns"
+    else empty end'
+}
+
+stop_task() {
+  local id
+  [[ -n ${1:-} ]] || fail "Name the task to stop, as omarchy agent task list shows it" 2
+  id=$(resolve "$1")
+  systemctl --user stop "$(unit_of "$id")" 2>/dev/null || true
+  if [[ ! -f $tasks_dir/$id/result.json ]]; then
+    jq -n --arg finished "$(date -Iseconds)" '{state: "stopped", finished: $finished}' >"$tasks_dir/$id/result.json"
+  fi
+  echo "Stopped $id"
+}
+
+# The session opens where it ran: its own worktree, when it made one. It is an
+# ordinary session from here on, in auto mode, a read-only task's included.
+resume() {
+  local id cwd session inline=()
+  id=$(resolve "${1:-}")
+  # Two Claude Codes writing one session would tangle it.
+  [[ $(state_of "$id") != "running" ]] || fail "$id is still running. Wait for it, or stop it first: omarchy agent task stop $id"
+  session=$(field "$id" session task)
+  cwd=$(transcript "$id" 'first(events | select(.type == "system" and .subtype == "init") | .cwd // empty)')
+  [[ -n $cwd && -d $cwd ]] || cwd=$(field "$id" dir task)
+  cd "$cwd"
+  [[ -t 0 && -t 1 ]] && inline=(--inline)
+  exec omarchy-agent "${inline[@]}" --agent claude --session "$session"
+}
+
+clean() {
+  local days=${1:-30} id
+  [[ $days =~ ^[0-9]+$ ]] || fail "clean takes a number of days, like 30" 2
+  [[ -d $tasks_dir ]] || return 0
+  while read -r id; do
+    [[ -n $id ]] || continue
+    [[ $(state_of "$id") == "running" ]] && continue
+    rm -rf "${tasks_dir:?}/$id"
+    echo "Forgot $id"
+  done < <(find "$tasks_dir" -mindepth 1 -maxdepth 1 -type d -mtime "+$days" -printf '%f\n')
+}
+
+command=${1:-list}
+(( $# )) && shift
+case "$command" in
+run) start "$@" ;;
+_run) run_task "$@" ;;
+list) list ;;
+show) show "$@" ;;
+log) log "$@" ;;
+stop) stop_task "$@" ;;
+resume) resume "$@" ;;
+clean) clean "$@" ;;
+*) fail "Usage: omarchy agent task [run|list|show|log|stop|resume|clean] (see omarchy agent task --help)" ;;
+esac
